@@ -1,0 +1,193 @@
+/// Tests for passkey registration and sign-in with a software authenticator.
+namespace blood_red.passkey.tests
+
+priv const NOW: i64 = 1_800_000_000
+
+priv fn rows_new() -> std.sync.Shared<std.sync.Mutex<Vec<blood_red.passkey.ChallengeRecord>>> { std.sync.Shared.new_mutex<Vec<blood_red.passkey.ChallengeRecord>>([]) }
+priv fn rows_free(move r: std.sync.Shared<std.sync.Mutex<Vec<blood_red.passkey.ChallengeRecord>>>) { std.sync.Shared.release_mutex(move r) }
+
+priv layer MemoryChallenges: blood_red.passkey.ChallengeStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<blood_red.passkey.ChallengeRecord>>> = rows_new()
+    defer rows_free(move rows)
+
+    fn put(record: blood_red.passkey.ChallengeRecord) {
+        std.sync.Shared.with_mutex<Vec<blood_red.passkey.ChallengeRecord>, ()>(rows, |mut r: Vec<blood_red.passkey.ChallengeRecord>| -> () { r.push(record.clone()) })
+    }
+    fn take(challenge: blood_red.Digest) -> Option<blood_red.passkey.ChallengeRecord> {
+        std.sync.Shared.with_mutex<Vec<blood_red.passkey.ChallengeRecord>, Option<blood_red.passkey.ChallengeRecord>>(rows, |mut r: Vec<blood_red.passkey.ChallengeRecord>| -> Option<blood_red.passkey.ChallengeRecord> {
+            for i in 0..r.len() {
+                if r[i].challenge == challenge {
+                    let found = r[i].clone()
+                    r.retain { x => x.challenge != challenge }
+                    return .Some(found)
+                }
+            }
+            .None
+        })
+    }
+}
+
+priv fn site() -> blood_red.passkey.Site fails { blood_red.Error } {
+    blood_red.passkey.Site.new("example.test", "https://login.example.test")?
+}
+
+priv fn client(kind: str, challenge: str, origin: str) -> str {
+    "{\"type\":\"${kind}\",\"challenge\":\"${challenge}\",\"origin\":\"${origin}\",\"crossOrigin\":false}"
+}
+
+priv fn auth(rp: str, flags: u8, count: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.sha256(rp))
+    out.push(flags)
+    out.push_u32_be(count)
+    out
+}
+
+priv fn attested(es256: bool, flags: u8) -> Vec<u8> {
+    let out = auth("example.test", flags, 0)
+    out.push_bytes([0u8; 16])
+    out.push_u16_be(16)
+    out.push_bytes([5u8; 16])
+    if es256 {
+        let point: [u8; 65] = [0u8; 65]
+        tls.p256_public_into([3u8; 32], mut point)
+        out.push_bytes([0xa5u8, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20])
+        out.push_bytes(point[1..33])
+        out.push_bytes([0x22u8, 0x58, 0x20])
+        out.push_bytes(point[33..65])
+    } else {
+        out.push_bytes([0xa4u8, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20])
+        out.push_bytes(std.crypto.ed25519_public([3u8; 32]))
+    }
+    out
+}
+
+priv fn sign(es256: bool, data: [u8], client_data: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = std.slice.to_vec(data)
+    msg.push_bytes(std.crypto.sha256(client_data))
+    if es256 { return tls.ecdsa_p256_sign([3u8; 32], std.crypto.sha256(msg)) }
+    std.slice.to_vec(std.crypto.ed25519_sign_bytes([3u8; 32], msg))
+}
+
+priv fn register(es256: bool) -> blood_red.passkey.Credential needs { blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    let ch = blood_red.passkey.begin(.Register, .Some("u"), NOW)?
+    blood_red.passkey.finish_registration(site()?, "u", client("webauthn.create", ch, "https://login.example.test"), attested(es256, 0x45), NOW + 5)?
+}
+
+priv fn attempt(cred: blood_red.passkey.Credential, client_data: str, data: [u8], now: i64) -> Result<u32, blood_red.Error> needs { blood_red.passkey.ChallengeStore } fails { blood_red.Error } {
+    let es = cred.key is .Es256(_)
+    let s = site()?
+    try blood_red.passkey.finish_sign_in(s, cred, client_data, data, sign(es, data, client_data), now)
+}
+
+test "both key types register and sign in, once per challenge" {
+    provide { MemoryChallenges, std.sys.Random.Live } {
+        for es in [true, false] {
+            let cred = register(es)?
+            assert cred.id.len() == 16
+            let ch = blood_red.passkey.begin(.SignIn, .None, NOW)?
+            let cd = client("webauthn.get", ch, "https://login.example.test")
+            let data = auth("example.test", 0x05, 0)
+            assert attempt(cred, cd, data, NOW + 5)? is .Ok(0)
+            assert attempt(cred, cd, data, NOW + 6)? is .Err(.Rejected)
+        }
+    }
+}
+
+test "phishing, replay and downgrade attempts are refused" {
+    provide { MemoryChallenges, std.sys.Random.Live } {
+        let cred = register(true)?
+        let good = "https://login.example.test"
+        let ok = auth("example.test", 0x05, 0)
+        let bad_origins = ["https://login.example.test.evil.test", "http://login.example.test", "https://example.test", "https://login-example.test"]
+        for origin in bad_origins {
+            let ch = blood_red.passkey.begin(.SignIn, .Some("u"), NOW)?
+            assert attempt(cred, client("webauthn.get", ch, origin), ok, NOW)? is .Err(.Rejected)
+        }
+        // Wrong ceremony, wrong site, no user verification, no presence, impossible backup flags.
+        let ch1 = blood_red.passkey.begin(.SignIn, .Some("u"), NOW)?
+        assert attempt(cred, client("webauthn.create", ch1, good), ok, NOW)? is .Err(.Rejected)
+        for data in [auth("evil.test", 0x05, 0), auth("example.test", 0x01, 0), auth("example.test", 0x04, 0), auth("example.test", 0x15, 0)] {
+            let ch = blood_red.passkey.begin(.SignIn, .Some("u"), NOW)?
+            assert attempt(cred, client("webauthn.get", ch, good), data, NOW)? is .Err(.Rejected)
+        }
+        // Made-up, expired, wrong-purpose and someone else's challenges.
+        assert attempt(cred, client("webauthn.get", blood_red.new_secret()?, good), ok, NOW)? is .Err(.Rejected)
+        let late = blood_red.passkey.begin(.SignIn, .Some("u"), NOW)?
+        assert attempt(cred, client("webauthn.get", late, good), ok, NOW + 300)? is .Err(.Rejected)
+        let reg = blood_red.passkey.begin(.Register, .Some("u"), NOW)?
+        assert attempt(cred, client("webauthn.get", reg, good), ok, NOW)? is .Err(.Rejected)
+        let theirs = blood_red.passkey.begin(.SignIn, .Some("v"), NOW)?
+        assert attempt(cred, client("webauthn.get", theirs, good), ok, NOW)? is .Err(.Rejected)
+        // A duplicate key and a cross-origin frame.
+        let dup = blood_red.passkey.begin(.SignIn, .Some("u"), NOW)?
+        assert attempt(cred, "{\"type\":\"webauthn.get\",\"type\":\"webauthn.get\",\"challenge\":\"${dup}\",\"origin\":\"${good}\"}", ok, NOW)? is .Err(.Rejected)
+        let framed = blood_red.passkey.begin(.SignIn, .Some("u"), NOW)?
+        assert attempt(cred, "{\"type\":\"webauthn.get\",\"challenge\":\"${framed}\",\"origin\":\"${good}\",\"crossOrigin\":true}", ok, NOW)? is .Err(.Rejected)
+    }
+}
+
+test "a bad signature or a cloned authenticator is refused" {
+    provide { MemoryChallenges, std.sys.Random.Live } {
+        let good = "https://login.example.test"
+        let cred = register(true)?
+        let ch = blood_red.passkey.begin(.SignIn, .None, NOW)?
+        let cd = client("webauthn.get", ch, good)
+        let data = auth("example.test", 0x05, 0)
+        let sig = sign(false, data, cd)
+        assert (try blood_red.passkey.finish_sign_in(site()?, cred, cd, data, sig, NOW)) is .Err(.Rejected)
+        cred.sign_count = 9
+        for (count, fine) in [(9u32, false), (0u32, false), (10u32, true)] {
+            let c = blood_red.passkey.begin(.SignIn, .None, NOW)?
+            let r = attempt(cred, client("webauthn.get", c, good), auth("example.test", 0x05, count), NOW)?
+            assert (r is .Ok(_)) == fine
+        }
+    }
+}
+
+test "malformed registrations are refused" {
+    provide { MemoryChallenges, std.sys.Random.Live } {
+        let good = "https://login.example.test"
+        let whole = attested(true, 0x45)
+        for n in 0..whole.len() {
+            let ch = blood_red.passkey.begin(.Register, .Some("u"), NOW)?
+            let r = try blood_red.passkey.finish_registration(site()?, "u", client("webauthn.create", ch, good), whole[0..n], NOW)
+            assert r is .Err(.Rejected)
+        }
+        let long = whole.clone()
+        long.push(0)
+        let off_curve = whole.clone()
+        off_curve[whole.len() - 1] = off_curve[whole.len() - 1] ^ 1
+        for data in [long, off_curve, attested(true, 0xc5), attested(true, 0x41)] {
+            let ch = blood_red.passkey.begin(.Register, .Some("u"), NOW)?
+            assert (try blood_red.passkey.finish_registration(site()?, "u", client("webauthn.create", ch, good), data, NOW)) is .Err(.Rejected)
+        }
+        let ch = blood_red.passkey.begin(.Register, .Some("u"), NOW)?
+        assert (try blood_red.passkey.finish_registration(site()?, "v", client("webauthn.create", ch, good), whole, NOW)) is .Err(.Rejected)
+        assert (try blood_red.passkey.begin(.Register, .None, NOW)) is .Err(.Config)
+    }
+}
+
+test "a site must be HTTPS on its own domain" {
+    assert (try blood_red.passkey.Site.new("example.test", "https://example.test:8443")) is .Ok(_)
+    for origin in ["http://example.test", "https://notexample.test", "https://example.test/", "https://example.test.evil.test", "https://example.test:1@evil.test"] {
+        assert (try blood_red.passkey.Site.new("example.test", origin)) is .Err(.Config)
+    }
+    assert (try blood_red.passkey.Site.new("test", "https://example.test")) is .Err(.Config)
+}
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+test "a passkey made by pyca/cryptography registers and signs in" {
+    provide { MemoryChallenges, std.sys.Random.Live } {
+        let ch = "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM"
+        let origin = "https://login.example.test"
+        blood_red.passkey.ChallengeStore.put(blood_red.passkey.ChallengeRecord { challenge: blood_red.digest_of("webauthn", ch)?, purpose: .Register, subject: .Some("u"), expires_at: NOW + 60 })?
+        let reg = unhex("9b263fbcb589853137b33ddcafa5bcc5403464ead4da766d0f819348bf8d472c45000000000000000000000000000000000000000000140909090909090909090909090909090909090909a5010203262001215820f9ebe464147cc102d92324d099d927c1a50e42d57a08a116ffec0a29819d8c6522582070baf7d12888902a6a0c1d67add103123c859ab69bf8e9431c9384930d4b7eee")?
+        let cred = blood_red.passkey.finish_registration(site()?, "u", client("webauthn.create", ch, origin), reg, NOW)?
+        assert cred.id.len() == 20
+        blood_red.passkey.ChallengeStore.put(blood_red.passkey.ChallengeRecord { challenge: blood_red.digest_of("webauthn", ch)?, purpose: .SignIn, subject: .None, expires_at: NOW + 60 })?
+        let sig = unhex("3046022100d425c4de36f01e675e64d49628bc96380191a03b77a7b0163acc22fdae191201022100b625002b5bee2f781e4a51dba89564d28af8daf40d7bb2a5b1375835392db5c2")?
+        assert blood_red.passkey.finish_sign_in(site()?, cred, client("webauthn.get", ch, origin), unhex("9b263fbcb589853137b33ddcafa5bcc5403464ead4da766d0f819348bf8d472c1d00000007")?, sig, NOW)? == 7
+    }
+}

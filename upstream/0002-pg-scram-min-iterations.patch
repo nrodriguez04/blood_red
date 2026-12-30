@@ -1,0 +1,86 @@
+diff --git a/pkg/pg/conn_tests.blood b/pkg/pg/conn_tests.blood
+index 1c159a8..102b40b 100644
+--- a/pkg/pg/conn_tests.blood
++++ b/pkg/pg/conn_tests.blood
+@@ -255,7 +255,7 @@ test "connect SCRAM-SHA-256 success, bad server signature, MD5 reject, and SslMo
+         let fixed_raw: Vec<u8> = std.rand.stream_bytes(0u64, 18u64)
+         let c_nonce: str = std.enc.base64_str(fixed_raw.view_of(), .Standard)
+         let salt: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+-        let (s_first, s_final): (str, str) = make_scram_server_msgs("secret", c_nonce, "srv99", salt, 4u32)?
++        let (s_first, s_final): (str, str) = make_scram_server_msgs("secret", c_nonce, "srv99", salt, 4096u32)?
+ 
+         // Full SCRAM-SHA-256 handshake.
+         {
+diff --git a/pkg/pg/scram.blood b/pkg/pg/scram.blood
+index afdab8f..a90d1d3 100644
+--- a/pkg/pg/scram.blood
++++ b/pkg/pg/scram.blood
+@@ -4,6 +4,10 @@ namespace pg
+ /// Upper bound on server-requested PBKDF2 iterations (guards against CPU exhaustion).
+ pub const SCRAM_MAX_ITERATIONS: u32 = 1_000_000u32
+ 
++/// Fewest PBKDF2 iterations a server may request (RFC 7677 section 4). A server that asks for less
++/// gets no proof, because a proof made with few iterations is cheap to crack offline.
++pub const SCRAM_MIN_ITERATIONS: u32 = 4096u32
++
+ priv fn xor32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+     let out: [u8; 32] = [0u8; 32]
+     for i in 0u64..32u64 {
+@@ -188,6 +192,9 @@ pub fn ScramClient.handle_server_first(mut sc: ScramClient, password: str, msg:
+         fail Error.Auth("empty SCRAM salt")
+     }
+     let iters: u32 = parse_positive_u32(msg[i0..i1])?
++    if iters < SCRAM_MIN_ITERATIONS {
++        fail Error.Auth("SCRAM iteration count below the RFC 7677 minimum of 4096")
++    }
+     let salted: [u8; 32] = pbkdf2_hmac_sha256(password, salt.view_of(), iters)?
+     defer std.mem.volatile_zero(mut salted)
+     let client_key: [u8; 32] = scram_hmac_sha256(salted, "Client Key")?
+diff --git a/pkg/pg/scram_config_tests.blood b/pkg/pg/scram_config_tests.blood
+index da7f00f..d75b454 100644
+--- a/pkg/pg/scram_config_tests.blood
++++ b/pkg/pg/scram_config_tests.blood
+@@ -34,7 +34,7 @@ test "SCRAM server-final retries cannot authenticate with a wiped signature" {
+         assert after_ok is .Err(.Auth(_))
+ 
+         let (bad, _): (ScramClient, str) = ScramClient.client_first("abc")?
+-        let _ = bad.handle_server_first("pw", "r=abcdef,s=AAAA,i=1")?
++        let _ = bad.handle_server_first("pw", "r=abcdef,s=AAAA,i=4096")?
+         let first_bad: Result<(), Error> = try { bad.verify_server_final(zero_sig)?; .Ok(()) } catch { e => .Err(e) }
+         assert first_bad is .Err(.Auth(_))
+         assert !bad.has_server_sig
+@@ -78,6 +78,10 @@ test "SCRAM-SHA-256 rejects bad nonces, iterations, salt, and server signature"
+         let (sc3, _): (ScramClient, str) = ScramClient.client_first("abc")?
+         let iter0: Result<str, Error> = try { .Ok(sc3.handle_server_first("pw", "r=abcdef,s=AAAA,i=0")?) } catch { e => .Err(e) }
+         assert iter0 is .Err(.Auth(_))
++        // Below the RFC 7677 minimum: no proof is made.
++        let (sc_low, _): (ScramClient, str) = ScramClient.client_first("abc")?
++        let iter_low: Result<str, Error> = try { .Ok(sc_low.handle_server_first("pw", "r=abcdef,s=AAAA,i=4095")?) } catch { e => .Err(e) }
++        assert iter_low is .Err(.Auth(_))
+         let pb0: Result<[u8; 32], Error> = try { .Ok(pbkdf2_hmac_sha256("pw", "salt", 0u32)?) } catch { e => .Err(e) }
+         assert pb0 is .Err(.Auth(_))
+         let pb_hi: Result<[u8; 32], Error> = try { .Ok(pbkdf2_hmac_sha256("pw", "salt", SCRAM_MAX_ITERATIONS + 1u32)?) } catch { e => .Err(e) }
+@@ -85,12 +89,12 @@ test "SCRAM-SHA-256 rejects bad nonces, iterations, salt, and server signature"
+ 
+         // Invalid base64 salt.
+         let (sc4, _): (ScramClient, str) = ScramClient.client_first("abc")?
+-        let bad_salt: Result<str, Error> = try { .Ok(sc4.handle_server_first("pw", "r=abcdef,s=!!!,i=1")?) } catch { e => .Err(e) }
++        let bad_salt: Result<str, Error> = try { .Ok(sc4.handle_server_first("pw", "r=abcdef,s=!!!,i=4096")?) } catch { e => .Err(e) }
+         assert bad_salt is .Err(.Auth(_))
+ 
+         // Wrong server signature and error attribute.
+         let (sc5, _): (ScramClient, str) = ScramClient.client_first("abc")?
+-        let _ = sc5.handle_server_first("pw", "r=abcdef,s=AAAA,i=1")?
++        let _ = sc5.handle_server_first("pw", "r=abcdef,s=AAAA,i=4096")?
+         let wrong_sig: Result<(), Error> = try { sc5.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")?; .Ok(()) } catch { e => .Err(e) }
+         assert wrong_sig is .Err(.Auth(_))
+         let srv_err: Result<(), Error> = try { sc5.verify_server_final("e=invalid-proof")?; .Ok(()) } catch { e => .Err(e) }
+@@ -640,7 +644,7 @@ priv layer ScramFailingCrypto(fail_pbkdf2: bool): crypto.Crypto {
+ }
+ 
+ test "SCRAM-SHA-256 maps crypto.Crypto backend failures to Error.Auth" {
+-    let s_first: str = "r=abcdef,s=AAAA,i=1"
++    let s_first: str = "r=abcdef,s=AAAA,i=4096"
+     provide { ScramFailingCrypto(true) } {
+         let (sc, _): (ScramClient, str) = ScramClient.client_first("abc")?
+         let res: Result<str, Error> = try sc.handle_server_first("pw", s_first)

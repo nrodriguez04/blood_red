@@ -1,0 +1,16 @@
+/// Tests that the Postgres settings can't be weakened.
+namespace blood_red.pg.tests
+
+test "finding 2: TLS is always verify-full and addresses are refused" {
+    let db = blood_red.pg.Database { host: "db.example.test", user: "app", password: "s3cret-value", database: "app" }
+    let c = blood_red.pg.secure_config(db)?
+    assert c.sslmode == .VerifyFull
+    assert !"$db".contains("s3cret-value")
+    assert !"$c".contains("s3cret-value")
+    for host in ["10.0.0.5", "::1", "", "bad host"] {
+        let bad = blood_red.pg.Database { host: host.clone(), user: "app", password: "x", database: "app" }
+        assert (try blood_red.pg.secure_config(bad)) is .Err(.BadHost)
+    }
+    let empty = blood_red.pg.Database { host: "db.example.test", user: "app", password: "", database: "app" }
+    assert (try blood_red.pg.secure_config(empty)) is .Err(.EmptyPassword)
+}

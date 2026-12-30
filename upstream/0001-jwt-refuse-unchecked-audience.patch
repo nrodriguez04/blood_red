@@ -1,0 +1,84 @@
+diff --git a/pkg/jwt/jwt_tests.blood b/pkg/jwt/jwt_tests.blood
+index e5ef2b3..244d59f 100644
+--- a/pkg/jwt/jwt_tests.blood
++++ b/pkg/jwt/jwt_tests.blood
+@@ -390,7 +390,6 @@ test "claims validation boundaries, leeway, overflow safety, and fractional Nume
+         let base = jwt.Claims {
+             iss: .Some("issuer-a"),
+             sub: .Some("user-1"),
+-            aud: .Some(.Many(["a", "b"])),
+             exp: .Some(1000),
+             nbf: .Some(500),
+             iat: .Some(500),
+@@ -940,7 +939,7 @@ test "require_iss and require_aud (rejecting empty aud array) stay consistent ac
+         let r_vc_iss = try jwt.validate_claims(jwt.Claims { exp: .Some(2_000_000_000) }, v_req_iss)
+         assert r_vc_iss == .Err(.MissingClaim { claim: .Iss })
+ 
+-        let v_req_aud = jwt.Validation { allowed_algorithms: jwt.AlgorithmSet.only(.HS256), now: 1_750_000_000, require_iss: true, require_aud: true }
++        let v_req_aud = jwt.Validation { allowed_algorithms: jwt.AlgorithmSet.only(.HS256), now: 1_750_000_000, require_iss: true, require_aud: true, allow_unchecked_audience: true }
+         expect_all_verify_err(tok_empty_aud, vk, v_req_aud, .InvalidAudience)
+         let c_aud = jwt.Claims { iss: .Some("id"), aud: .Some(.Many([])), exp: .Some(2_000_000_000) }
+         assert (try jwt.validate_claims(c_aud, v_req_aud)) == .Err(.InvalidAudience)
+@@ -951,6 +950,23 @@ test "require_iss and require_aud (rejecting empty aud array) stay consistent ac
+     }
+ }
+ 
++test "a token that names an audience is refused when none is configured (RFC 7519 section 4.1.3)" {
++    provide { crypto.Unaudited } {
++        let sk = jwt.SigningKey.hs256(make_hs256_secret())?
++        let vk = sk.verifying_key()?
++        let v = jwt.Validation.new(.HS256, 1_750_000_000)
++        for aud in [jwt.Audience.Single("svc"), jwt.Audience.Many(["svc", "other"])] {
++            let claims = jwt.Claims { aud: .Some(aud.clone()), exp: .Some(2_000_000_000) }
++            let tok = jwt.sign(jwt.Header.new(.HS256), claims, sk)?
++            expect_all_verify_err(tok, vk, v, .InvalidAudience)
++            let _ = jwt.verify(tok, vk, jwt.Validation { audience: .Some("svc"), ..v.clone() })?
++            let _ = jwt.verify(tok, vk, jwt.Validation { allow_unchecked_audience: true, ..v.clone() })?
++        }
++        let no_aud = jwt.sign(jwt.Header.new(.HS256), jwt.Claims { exp: .Some(2_000_000_000) }, sk)?
++        let _ = jwt.verify(no_aud, vk, v)?
++    }
++}
++
+ test "sign_raw_payload rejects non-object JSON with PayloadNotObject and checks key before mutating out" {
+     provide { crypto.Unaudited } {
+         let sk = jwt.SigningKey.hs256(make_hs256_secret())?
+diff --git a/pkg/jwt/types.blood b/pkg/jwt/types.blood
+index 5cd53a8..827a746 100644
+--- a/pkg/jwt/types.blood
++++ b/pkg/jwt/types.blood
+@@ -507,7 +507,12 @@ pub struct Validation {
+     /// When `.Some(want)`, require `iss` to be present and equal to `want`.
+     pub issuer: Option<str> = .None
+     /// When `.Some(want)`, require `aud` to be present and contain `want`.
++    /// When `.None`, a token that names an audience is refused (RFC 7519 §4.1.3) unless
++    /// `allow_unchecked_audience` is set.
+     pub audience: Option<str> = .None
++    /// Accept a token whose `aud` is present while `audience` is `.None` (default: `false`). Set it
++    /// only when the caller checks the returned `aud` itself.
++    pub allow_unchecked_audience: bool = false
+     /// When `.Some(want)`, require `sub` to be present and equal to `want`.
+     pub subject: Option<str> = .None
+     /// When `.Some(want)`, require header `typ` to match `want` (ASCII case-insensitive; RFC 7519 §5.1 /
+diff --git a/pkg/jwt/verify.blood b/pkg/jwt/verify.blood
+index 6899f80..1540301 100644
+--- a/pkg/jwt/verify.blood
++++ b/pkg/jwt/verify.blood
+@@ -798,6 +798,8 @@ priv fn validate_payload_json_in_place_inner(
+     if validation.audience is .Some(_) {
+         if (seen_reg & 4u8) == 0u8 { fail .MissingClaim { claim: .Aud } }
+         if !aud_ok { fail .InvalidAudience }
++    } else if !validation.allow_unchecked_audience && (seen_reg & 4u8) != 0u8 {
++        fail .InvalidAudience
+     } else if validation.require_aud {
+         if (seen_reg & 4u8) == 0u8 { fail .MissingClaim { claim: .Aud } }
+         if !aud_non_empty { fail .InvalidAudience }
+@@ -854,6 +856,8 @@ pub fn validate_claims(claims: Claims, validation: Validation) fails { Error } {
+     if validation.audience is .Some(want) {
+         let .Some(actual) = claims.aud else { fail .MissingClaim { claim: .Aud } }
+         if !actual.contains(want) { fail .InvalidAudience }
++    } else if !validation.allow_unchecked_audience && claims.aud is .Some(_) {
++        fail .InvalidAudience
+     } else if validation.require_aud {
+         let .Some(actual) = claims.aud else { fail .MissingClaim { claim: .Aud } }
+         if actual.is_empty() { fail .InvalidAudience }

@@ -1,0 +1,104 @@
+/// Sessions kept alive by one-time refresh tokens, with theft detection.
+///
+/// Each refresh spends the old token and issues a new one. If a spent token comes back, someone
+/// has a copy, so the whole session is revoked (RFC 9700 section 4.14.2).
+namespace blood_red
+
+/// Seconds a session may sit unused.
+pub const SESSION_IDLE_TTL: i64 = 7 * 86400
+/// Seconds after sign-in when the user must sign in again whatever happens.
+pub const SESSION_MAX_TTL: i64 = 30 * 86400
+
+/// One refresh token as stored: never the token itself.
+@derive(Eq, Show)
+pub struct RefreshRecord {
+    pub token: Digest
+    pub session: str
+    pub subject: str
+    pub auth_time: i64
+    pub assurance: Assurance
+    pub idle_expires_at: i64
+}
+
+/// What spending a refresh token found.
+pub enum Spent {
+    /// No such token.
+    Unknown,
+    /// First use: it's now marked spent.
+    First(RefreshRecord),
+    /// It had already been spent.
+    Again(RefreshRecord),
+}
+
+/// Where sessions live. Each operation must be atomic across every server: see docs/store.sql.
+pub shareable service SessionStore {
+    /// Saves a refresh token. Answers false, saving nothing, when its session is revoked.
+    fn insert(record: RefreshRecord) -> bool fails { Error }
+    /// Marks a token spent and says what it was. Of two calls at once, only one may see `First`.
+    fn spend(token: Digest) -> Spent fails { Error }
+    /// Revokes a session for good, spent and unspent tokens alike.
+    fn revoke_session(session: str) fails { Error }
+    /// Revokes every session of `subject`. Call it after a password or passkey change.
+    fn revoke_subject(subject: str) fails { Error }
+    /// Whether a session has been revoked. An unknown session counts as revoked.
+    fn is_revoked(session: str) -> bool fails { Error }
+}
+
+/// A live session and the refresh token to hand to the client. Send the token in a cookie marked
+/// `__Host-`, `Secure`, `HttpOnly` and `SameSite=Strict`, never in a URL.
+pub struct Session {
+    pub id: str
+    pub subject: str
+    pub auth_time: i64
+    pub assurance: Assurance
+    pub refresh_token: str
+}
+
+impl std.Show for Session {
+    fn show(x: Self, mut s: str) {
+        s.push("Session { id: ")
+        s.push(x.id)
+        s.push(", refresh_token: <REDACTED> }")
+    }
+}
+
+/// Starts a session once the user has proved who they are. Always starts a new one: never carry an
+/// id over from before sign-in.
+pub fn start_session(subject: str, assurance: Assurance, now: i64) -> Session needs { SessionStore, std.sys.Random } fails { Error } {
+    if !ident_ok(subject) || now <= 0 || now > 253_402_300_799 { fail Error.Config }
+    session_issue(new_secret()?, subject, now, assurance, now)?
+}
+
+priv fn session_issue(id: str, subject: str, auth_time: i64, assurance: Assurance, now: i64) -> Session needs { SessionStore, std.sys.Random } fails { Error } {
+    let token = new_secret()?
+    let hard_stop = auth_time + SESSION_MAX_TTL
+    let idle = now + SESSION_IDLE_TTL
+    let saved = SessionStore.insert(RefreshRecord {
+        token: digest_of("refresh", token)?, session: id.clone(), subject: subject.clone(),
+        auth_time, assurance, idle_expires_at: if idle < hard_stop { idle } else { hard_stop },
+    })?
+    // The session was revoked while this ran.
+    if !saved { fail Error.Rejected }
+    Session { id: id.clone(), subject: subject.clone(), auth_time, assurance, refresh_token: token }
+}
+
+/// Swaps a refresh token for a new one. A token that was already spent revokes its session and
+/// fails `Error.Reused`. A client that retries after losing a reply lands there too and must sign
+/// in again; that is the price of catching theft.
+pub fn refresh_session(token: str, now: i64) -> Session needs { SessionStore, std.sys.Random } fails { Error } {
+    if now <= 0 || now > 253_402_300_799 { fail Error.Rejected }
+    match SessionStore.spend(digest_of("refresh", token)?)? {
+        .Unknown => fail Error.Rejected
+        .Again(r) => {
+            SessionStore.revoke_session(r.session)?
+            fail Error.Reused
+        }
+        .First(r) => {
+            if now >= r.idle_expires_at || now >= r.auth_time + SESSION_MAX_TTL || now < r.auth_time {
+                SessionStore.revoke_session(r.session)?
+                fail Error.Rejected
+            }
+            session_issue(r.session, r.subject, r.auth_time, r.assurance, now)?
+        }
+    }
+}

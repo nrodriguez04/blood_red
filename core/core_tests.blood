@@ -1,0 +1,241 @@
+/// Tests for tokens, passwords, sessions and throttling, attacks first.
+namespace blood_red.tests
+
+priv const NOW: i64 = 1_800_000_000
+
+priv fn seed(n: u8) -> [u8; 32] { [n; 32] }
+
+priv fn grant() -> blood_red.Grant {
+    blood_red.Grant { subject: "user_1", audience: "api.example.test", session: "sess_1", auth_time: NOW - 10, assurance: .Passkey }
+}
+
+priv fn verifier(key_seed: u8) -> blood_red.Verifier needs { crypto.Crypto } fails { blood_red.Error } {
+    let v = blood_red.Verifier.new("https://auth.example.test", "api.example.test")?
+    v.add_key("k1", blood_red.Issuer.new("https://auth.example.test", "k1", seed(key_seed))?.public_key()?)?
+    v
+}
+
+priv fn refused(v: blood_red.Verifier, token: str, now: i64) -> bool needs { crypto.Crypto } {
+    (try v.verify(token, now)) is .Err(.Rejected)
+}
+
+/// Signs any payload with the trusted key, to reach the checks behind the signature.
+priv fn forge(typ: str, payload: str) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    let header = jwt.Header { alg: .EdDSA, typ: .Some(typ.clone()), kid: .Some("k1") }
+    jwt.sign_raw_payload(header, payload, jwt.SigningKey.ed25519_from_array(seed(1)))?
+}
+
+priv fn payload(aud: str, iat: i64, exp: i64) -> str {
+    "{\"iss\":\"https://auth.example.test\",\"sub\":\"u\",${aud}\"exp\":${exp},\"nbf\":${iat},\"iat\":${iat},\"jti\":\"j\",\"sid\":\"s\",\"auth_time\":${iat},\"acr\":\"pwd\"}"
+}
+
+test "a token round-trips and expires on time" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let i = blood_red.Issuer.new("https://auth.example.test", "k1", seed(1))?
+        let v = verifier(1)?
+        let t = i.issue(grant(), NOW)?
+        let p = v.verify(t, NOW + 299)?
+        assert p.subject == "user_1"
+        assert p.session == "sess_1"
+        assert p.is_fresh(.Passkey, 600, NOW)
+        assert !p.is_fresh(.Passkey, 5, NOW)
+        assert refused(v, t, NOW + 300)
+        assert refused(v, t, NOW - 1)
+        assert i.issue(grant(), NOW)? != t
+    }
+}
+
+test "finding 1: issuer and audience are mandatory and must match" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        assert (try blood_red.Verifier.new("", "api.example.test")) is .Err(.Config)
+        assert (try blood_red.Verifier.new("https://auth.example.test", "")) is .Err(.Config)
+        let v = verifier(1)?
+        assert v.verify(forge("at+jwt", payload("\"aud\":\"api.example.test\",", NOW, NOW + 60))?, NOW)?.subject == "u"
+        assert refused(v, forge("at+jwt", payload("\"aud\":\"other.example.test\",", NOW, NOW + 60))?, NOW)
+        assert refused(v, forge("at+jwt", payload("", NOW, NOW + 60))?, NOW)
+        assert refused(v, forge("at+jwt", payload("\"aud\":[\"api.example.test\"],", NOW, NOW + 60))?, NOW)
+        assert refused(v, forge("at+jwt", payload("\"aud\":[\"api.example.test\",\"other\"],", NOW, NOW + 60))?, NOW)
+        let i2 = blood_red.Issuer.new("https://evil.example.test", "k1", seed(1))?
+        assert refused(v, i2.issue(grant(), NOW)?, NOW)
+    }
+}
+
+test "wrong type, long life, bad key and tampering are refused" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let v = verifier(1)?
+        let aud = "\"aud\":\"api.example.test\","
+        assert refused(v, forge("JWT", payload(aud, NOW, NOW + 60))?, NOW)
+        assert refused(v, forge("at+jwt", payload(aud, NOW, NOW + 901))?, NOW)
+        assert !refused(v, forge("at+jwt", payload(aud, NOW, NOW + 900))?, NOW)
+        let t = blood_red.Issuer.new("https://auth.example.test", "k1", seed(1))?.issue(grant(), NOW)?
+        assert refused(verifier(2)?, t, NOW)
+        let raw: Vec<u8> = std.slice.to_vec(t)
+        for at in 0..raw.len() {
+            let bad = raw.clone()
+            bad[at] = if bad[at] == 'A' { 'B' } else { 'A' }
+            assert refused(v, std.bytes.to_str(bad)?, NOW)
+        }
+        for junk in ["", ".", "..", "a.b.c", "eyJhbGciOiJub25lIn0.e30."] { assert refused(v, junk, NOW) }
+        assert v.remove_key("k1")
+        assert refused(v, t, NOW)
+    }
+}
+
+test "an HMAC key can't be trusted, so algorithms can't be confused" {
+    provide { crypto.Unaudited } {
+        let v = verifier(1)?
+        assert (try v.add_key("k2", jwt.VerifyingKey.hs256(seed(9))?)) is .Err(.Config)
+        let public = seed(1)
+        let header = jwt.Header { alg: .HS256, typ: .Some("at+jwt"), kid: .Some("k1") }
+        let t = jwt.sign_raw_payload(header, payload("\"aud\":\"api.example.test\",", NOW, NOW + 60), jwt.SigningKey.hs256(public)?)?
+        assert refused(v, t, NOW)
+    }
+}
+
+test "weak settings are refused" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        assert (try blood_red.Issuer.new("i", "k", seed(0))) is .Err(.Config)
+        assert (try blood_red.Verifier.new("i", "a", 61)) is .Err(.Config)
+        let i = blood_red.Issuer.new("i", "k", seed(1))?
+        assert (try i.issue(blood_red.Grant { ttl: 901, ..grant() }, NOW)) is .Err(.Config)
+        assert (try i.issue(blood_red.Grant { ttl: 0, ..grant() }, NOW)) is .Err(.Config)
+        assert (try i.issue(blood_red.Grant { auth_time: NOW + 1, ..grant() }, NOW)) is .Err(.Config)
+    }
+}
+
+test "passwords verify, salts differ, and the pepper matters" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let p = blood_red.Passwords.new(seed(7))?
+        defer p.wipe()
+        let other = blood_red.Passwords.new(seed(8))?
+        defer other.wipe()
+        let good = "correct horse battery"
+        let h = p.hash(good)?
+        assert p.verify(good, .Some(h.clone()))?
+        assert !p.verify("correct horse batterz", .Some(h.clone()))?
+        assert !other.verify(good, .Some(h.clone()))?
+        assert !p.verify(good, .None)?
+        assert !p.verify(good, .Some("$$argon2id$$v=19$$m=8,t=1,p=1$$AAAA$$AAAA"))?
+        assert p.hash(good)? != h
+        assert (try p.hash("fourteen chars")) is .Err(.Rejected)
+        assert (try p.hash(std.text.repeat("a", 1025))) is .Err(.Rejected)
+    }
+}
+
+/// A single-process store. Every operation holds one lock, so each is atomic.
+priv struct Row { priv record: blood_red.RefreshRecord, priv spent: bool }
+priv struct Table { priv rows: Vec<Row>, priv revoked: Vec<str> }
+
+priv fn table_new() -> std.sync.Shared<std.sync.Mutex<Table>> { std.sync.Shared.new_mutex<Table>(Table { rows: [], revoked: [] }) }
+priv fn table_free(move t: std.sync.Shared<std.sync.Mutex<Table>>) { std.sync.Shared.release_mutex(move t) }
+
+priv layer MemoryStore: blood_red.SessionStore {
+    let table: std.sync.Shared<std.sync.Mutex<Table>> = table_new()
+    defer table_free(move table)
+
+    fn insert(record: blood_red.RefreshRecord) -> bool {
+        std.sync.Shared.with_mutex<Table, bool>(table, |mut t: Table| -> bool {
+            for s in t.revoked { if s == record.session { return false } }
+            t.rows.push(Row { record: record.clone(), spent: false })
+            true
+        })
+    }
+    fn spend(token: blood_red.Digest) -> blood_red.Spent {
+        std.sync.Shared.with_mutex<Table, blood_red.Spent>(table, |mut t: Table| -> blood_red.Spent {
+            for i in 0..t.rows.len() {
+                if t.rows[i].record.token == token {
+                    let was = t.rows[i].spent
+                    t.rows[i].spent = true
+                    let r = t.rows[i].record.clone()
+                    return if was { blood_red.Spent.Again(r) } else { blood_red.Spent.First(r) }
+                }
+            }
+            blood_red.Spent.Unknown
+        })
+    }
+    fn revoke_session(session: str) {
+        std.sync.Shared.with_mutex<Table, ()>(table, |mut t: Table| -> () { t.revoked.push(session.clone()) })
+    }
+    fn revoke_subject(subject: str) {
+        std.sync.Shared.with_mutex<Table, ()>(table, |mut t: Table| -> () {
+            for i in 0..t.rows.len() {
+                if t.rows[i].record.subject == subject { t.revoked.push(t.rows[i].record.session.clone()) }
+            }
+        })
+    }
+    fn is_revoked(session: str) -> bool {
+        std.sync.Shared.with_mutex<Table, bool>(table, |mut t: Table| -> bool {
+            for s in t.revoked { if s == session { return true } }
+            for i in 0..t.rows.len() { if t.rows[i].record.session == session { return false } }
+            true
+        })
+    }
+}
+
+test "a reused refresh token kills the whole session, thief included" {
+    provide { MemoryStore, std.sys.Random.Live } {
+        let s1 = blood_red.start_session("u", .Passkey, NOW)?
+        let s2 = blood_red.refresh_session(s1.refresh_token, NOW + 10)?
+        assert s2.id == s1.id
+        assert s2.auth_time == NOW
+        assert s2.refresh_token != s1.refresh_token
+        assert !blood_red.SessionStore.is_revoked(s1.id)?
+        assert (try blood_red.refresh_session(s1.refresh_token, NOW + 20)) is .Err(.Reused)
+        assert blood_red.SessionStore.is_revoked(s1.id)?
+        assert (try blood_red.refresh_session(s2.refresh_token, NOW + 30)) is .Err(.Rejected)
+    }
+}
+
+test "sessions end when idle, at the hard limit, and on revocation" {
+    provide { MemoryStore, std.sys.Random.Live } {
+        let idle = blood_red.start_session("u", .Password, NOW)?
+        assert (try blood_red.refresh_session(idle.refresh_token, NOW + blood_red.SESSION_IDLE_TTL)) is .Err(.Rejected)
+        let s = blood_red.start_session("u", .Password, NOW)?
+        let at = NOW
+        for _k in 0..4 {
+            at = at + blood_red.SESSION_IDLE_TTL - 1
+            s = blood_red.refresh_session(s.refresh_token, at)?
+        }
+        assert (try blood_red.refresh_session(s.refresh_token, NOW + blood_red.SESSION_MAX_TTL)) is .Err(.Rejected)
+        let gone = blood_red.start_session("v", .Password, NOW)?
+        blood_red.SessionStore.revoke_subject("v")?
+        assert (try blood_red.refresh_session(gone.refresh_token, NOW + 1)) is .Err(.Rejected)
+        assert (try blood_red.refresh_session("short", NOW)) is .Err(.Rejected)
+        assert (try blood_red.refresh_session(blood_red.new_secret()?, NOW)) is .Err(.Rejected)
+    }
+}
+
+test "secrets never show up in output" {
+    provide { MemoryStore, std.sys.Random.Live } {
+        let s = blood_red.start_session("u", .Password, NOW)?
+        assert !"$s".contains(s.refresh_token)
+        assert "${blood_red.digest_of("refresh", s.refresh_token)?}" == "Digest(<REDACTED>)"
+        assert blood_red.digest_of("refresh", s.refresh_token)? != blood_red.digest_of("webauthn", s.refresh_token)?
+    }
+}
+
+test "guessing slows down but never locks for good" {
+    let a = blood_red.Attempts {}
+    for _k in 0..5 { a = a.failed(NOW) }
+    assert a.allowed(NOW)
+    a = a.failed(NOW)
+    assert !a.allowed(NOW)
+    assert a.allowed(NOW + 1)
+    for _k in 0..100 { a = a.failed(NOW) }
+    assert !a.allowed(NOW + 899)
+    assert a.allowed(NOW + 900)
+    assert a.succeeded().allowed(NOW)
+    assert blood_red.Attempts { failures: std.u32.MAX }.failed(NOW).failures == std.u32.MAX
+}
+
+test "values made by argon2-cffi and pyca/cryptography are accepted" {
+    provide { crypto.Unaudited } {
+        let p = blood_red.Passwords.new(seed(7))?
+        defer p.wipe()
+        assert p.verify("correct horse battery", .Some("$$blood_red$$v=1$$argon2id,m=65536,t=3,p=4$$AAECAwQFBgcICQoLDA0ODw$$Hugm5qHwqbrM_Alq2--L5s7ucS0sCMCqOpRTrAIxIRs"))?
+        let t = "eyJ0eXAiOiAiYXQrand0IiwgImtpZCI6ICJrMSIsICJhbGciOiAiRWREU0EifQ.eyJpc3MiOiAiaHR0cHM6Ly9hdXRoLmV4YW1wbGUudGVzdCIsICJzdWIiOiAicHkiLCAiYXVkIjogImFwaS5leGFtcGxlLnRlc3QiLCAiZXhwIjogMTgwMDAwMDA2MCwgIm5iZiI6IDE4MDAwMDAwMDAsICJpYXQiOiAxODAwMDAwMDAwLCAianRpIjogImoiLCAic2lkIjogInMiLCAiYXV0aF90aW1lIjogMTgwMDAwMDAwMCwgImFjciI6ICJwYXNza2V5In0.k6ztFklnr7uILlDIPMZeai8QzJVnvPoqT3ZSN8udJTJD-5UoNyUHEXnraxoqrZIDEMwohIG4JEizfA1BQbHgBw"
+        let who = verifier(1)?.verify(t, NOW)?
+        assert who.subject == "py"
+        assert who.assurance is .Passkey
+    }
+}

@@ -1,0 +1,10 @@
+/// WebAuthn passkey registration and assertion checks (ES256 and Ed25519).
+/// `tls` declares `.Fs` only for its system trust store; this package never uses it.
+Package {
+    name: "blood_red.passkey"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "blood_red", caps: [.Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,182 @@
+/// Short-lived access tokens: Ed25519 only, with issuer and audience that can't be left out.
+///
+/// `pkg/jwt` accepts a token that names an audience when the caller configured none, against
+/// RFC 7519 section 4.1.3. Here `Verifier.new` has no way to be built without both, and a token
+/// must name exactly that one audience.
+namespace blood_red
+
+/// Longest lifetime an access token may have, in seconds. They can't be revoked, so keep it short.
+pub const ACCESS_MAX_TTL: i64 = 900
+/// Most clock difference tolerated between servers, in seconds.
+pub const MAX_LEEWAY: u64 = 60
+/// The JOSE `typ` of an access token (RFC 9068), so no other JWT can stand in for one.
+pub const ACCESS_TYP: str = "at+jwt"
+
+/// How strongly the user proved who they are.
+@derive(Copy, Eq, Show)
+pub enum Assurance {
+    /// A password alone.
+    Password,
+    /// A passkey with user verification: phishing-resistant and multi-factor.
+    Passkey,
+}
+
+priv fn Assurance.code(a: Assurance) -> str { match a { .Password => "pwd", .Passkey => "passkey" } }
+
+priv fn assurance_from(code: str) -> Option<Assurance> {
+    if code == "pwd" { return .Some(.Password) }
+    if code == "passkey" { return .Some(.Passkey) }
+    .None
+}
+
+/// Every claim is required. `aud` is one string, so a token for several audiences doesn't decode.
+@derive(std.Json)
+priv struct AccessClaims {
+    pub iss: str
+    pub sub: str
+    pub aud: str
+    pub exp: i64
+    pub nbf: i64
+    pub iat: i64
+    pub jti: str
+    pub sid: str
+    pub auth_time: i64
+    pub acr: str
+}
+
+/// Who a verified access token speaks for.
+@derive(Eq, Show)
+pub struct Principal {
+    pub subject: str
+    pub session: str
+    pub token_id: str
+    pub auth_time: i64
+    pub assurance: Assurance
+    pub expires_at: i64
+}
+
+/// Whether the user signed in with at least `need` within the last `max_age` seconds. Ask before
+/// anything sensitive, like changing a credential or moving money.
+pub fn Principal.is_fresh(p: Principal, need: Assurance, max_age: i64, now: i64) -> bool {
+    if need is .Passkey && !(p.assurance is .Passkey) { return false }
+    max_age >= 0 && p.auth_time <= now && now - p.auth_time <= max_age
+}
+
+/// Text that is safe as an identifier: 1 to 255 printable ASCII bytes, no spaces.
+priv fn ident_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 255 { return false }
+    let b: [u8] = s
+    for i in 0..b.len() { if b[i] <= 0x20 || b[i] >= 0x7f { return false } }
+    true
+}
+
+/// Signs access tokens. Keep it on the auth server only; every other service needs just a
+/// `Verifier`. Call `wipe` when it's no longer needed.
+pub struct Issuer {
+    priv issuer: str
+    priv kid: str
+    priv key: jwt.SigningKey
+}
+
+/// `seed` is a 32-byte Ed25519 seed from the system random source; wipe your copy afterwards.
+pub fn Issuer.new(issuer: str, kid: str, seed: [u8]) -> Issuer fails { Error } {
+    if !ident_ok(issuer) || !ident_ok(kid) || seed.len() != 32 { fail Error.Config }
+    let zero: [u8; 32] = [0u8; 32]
+    if std.crypto.ct_eq(zero, seed) { fail Error.Config }
+    let key = jwt.SigningKey.ed25519_seed(seed) catch { _ => fail Error.Config }
+    Issuer { issuer: issuer.clone(), kid: kid.clone(), key }
+}
+
+/// The public half, for `Verifier.add_key`.
+pub fn Issuer.public_key(i: Issuer) -> jwt.VerifyingKey needs { crypto.Crypto } fails { Error } {
+    i.key.verifying_key() catch { _ => fail Error.Crypto }
+}
+
+pub fn Issuer.wipe(mut i: Issuer) { i.key.wipe() }
+
+/// What to put in an access token.
+pub struct Grant {
+    pub subject: str
+    pub audience: str
+    pub session: str
+    pub auth_time: i64
+    pub assurance: Assurance
+    pub ttl: i64 = 300
+}
+
+/// Signs an access token for `grant`, valid from `now` for `grant.ttl` seconds.
+pub fn Issuer.issue(i: Issuer, grant: Grant, now: i64) -> str needs { crypto.Crypto, std.sys.Random } fails { Error } {
+    if !ident_ok(grant.subject) || !ident_ok(grant.audience) || !ident_ok(grant.session) { fail Error.Config }
+    if grant.ttl <= 0 || grant.ttl > ACCESS_MAX_TTL { fail Error.Config }
+    if now <= 0 || now > 253_402_300_799 || grant.auth_time <= 0 || grant.auth_time > now { fail Error.Config }
+    let claims = AccessClaims {
+        iss: i.issuer.clone(), sub: grant.subject.clone(), aud: grant.audience.clone(),
+        exp: now + grant.ttl, nbf: now, iat: now, jti: new_secret()?,
+        sid: grant.session.clone(), auth_time: grant.auth_time, acr: grant.assurance.code(),
+    }
+    let header = jwt.Header { alg: .EdDSA, typ: .Some(ACCESS_TYP), kid: .Some(i.kid.clone()) }
+    jwt.sign_typed(header, claims, i.key) catch { _ => fail Error.Crypto }
+}
+
+priv struct TrustedKey { priv kid: str, priv key: jwt.VerifyingKey }
+
+/// Checks access tokens for one issuer and one audience: this service.
+pub struct Verifier {
+    priv issuer: str
+    priv audience: str
+    priv leeway: u64
+    priv keys: Vec<TrustedKey>
+}
+
+/// `issuer` and `audience` are both required. Add at least one key before verifying.
+pub fn Verifier.new(issuer: str, audience: str, leeway: u64 = 0) -> Verifier fails { Error } {
+    if !ident_ok(issuer) || !ident_ok(audience) || leeway > MAX_LEEWAY { fail Error.Config }
+    Verifier { issuer: issuer.clone(), audience: audience.clone(), leeway, keys: [] }
+}
+
+/// Trusts `key` under `kid`. Only Ed25519 keys are taken, so a public key can never be used as an
+/// HMAC secret. To rotate, add the new key, switch the issuer, then `remove_key` the old one after
+/// `ACCESS_MAX_TTL` seconds.
+pub fn Verifier.add_key(mut v: Verifier, kid: str, move key: jwt.VerifyingKey) fails { Error } {
+    if !ident_ok(kid) || !(key.algorithm() is .EdDSA) || key.is_wiped() || v.keys.len() >= 16 { fail Error.Config }
+    for k in v.keys { if k.kid == kid { fail Error.Config } }
+    v.keys.push(TrustedKey { kid: kid.clone(), key })
+}
+
+/// Stops trusting `kid` at once. Says whether it was trusted.
+pub fn Verifier.remove_key(mut v: Verifier, kid: str) -> bool {
+    let before = v.keys.len()
+    v.keys.retain { k => k.kid != kid }
+    v.keys.len() < before
+}
+
+/// Checks `token` at `now` (Unix seconds). Every refusal is `Error.Rejected`.
+pub fn Verifier.verify(v: Verifier, token: str, now: i64) -> Principal needs { crypto.Crypto } fails { Error } {
+    if now <= 0 || now > 253_402_300_799 { fail Error.Rejected }
+    let limits = jwt.Limits { max_token_bytes: 4096, max_header_bytes: 512, max_payload_bytes: 3072, max_header_fields: 8, max_payload_fields: 32, max_audience_entries: 1 }
+    let peeked = jwt.peek_header_with(token, limits) catch { _ => fail Error.Rejected }
+    let .Some(kid) = peeked.kid else { fail Error.Rejected }
+    let .Some(at) = v.keys.find_index { k => k.kid == kid } else { fail Error.Rejected }
+    let policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
+        now, leeway: v.leeway,
+        require_exp: true, require_nbf: true, require_iat: true, require_iss: true,
+        require_aud: true, require_sub: true, require_jti: true, reject_future_iat: true,
+        issuer: .Some(v.issuer.clone()), audience: .Some(v.audience.clone()),
+        required_typ: .Some(ACCESS_TYP), limits,
+    }
+    let ok = jwt.verify_typed<AccessClaims>(token, v.keys[at].key, policy) catch { _ => fail Error.Rejected }
+    let c = ok.payload
+    // `pkg/jwt` checks these too. Checking the decoded claims again means a later change there
+    // can't quietly weaken this package.
+    if c.iss != v.issuer || c.aud != v.audience { fail Error.Rejected }
+    if c.iat <= 0 || c.nbf < c.iat || c.exp <= c.iat || c.exp > 253_402_300_799 { fail Error.Rejected }
+    if c.exp - c.iat > ACCESS_MAX_TTL { fail Error.Rejected }
+    if c.auth_time <= 0 || c.auth_time > c.iat { fail Error.Rejected }
+    if !ident_ok(c.sub) || !ident_ok(c.sid) || !ident_ok(c.jti) { fail Error.Rejected }
+    let .Some(assurance) = assurance_from(c.acr) else { fail Error.Rejected }
+    Principal {
+        subject: c.sub.clone(), session: c.sid.clone(), token_id: c.jti.clone(),
+        auth_time: c.auth_time, assurance, expires_at: c.exp,
+    }
+}

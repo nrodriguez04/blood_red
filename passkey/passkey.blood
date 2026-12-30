@@ -1,0 +1,212 @@
+/// Passkey (WebAuthn Level 3) checks for a server: ES256 and Ed25519, user verification always
+/// required, attestation ignored.
+///
+/// The browser hands over raw bytes: `response.clientDataJSON`, `response.getAuthenticatorData()`
+/// (registration) or `response.authenticatorData` (sign-in), and `response.signature`. No CBOR is
+/// parsed: CTAP2 fixes the exact bytes of both key types, so they are compared instead.
+namespace blood_red.passkey
+
+/// Seconds a challenge stays good.
+pub const CHALLENGE_TTL: i64 = 300
+
+@derive(Copy, Eq, Show)
+pub enum Purpose { Register, SignIn }
+
+/// An outstanding challenge as stored: never the challenge itself.
+@derive(Eq, Show)
+pub struct ChallengeRecord {
+    pub challenge: blood_red.Digest
+    pub purpose: Purpose
+    /// The account this is for. `.None` only for a sign-in that lets the passkey say who it is.
+    pub subject: Option<str>
+    pub expires_at: i64
+}
+
+/// Where outstanding challenges live. `take` must be atomic across every server.
+pub shareable service ChallengeStore {
+    fn put(record: ChallengeRecord) fails { blood_red.Error }
+    /// Deletes a challenge and returns it, so it can be used once at most.
+    fn take(challenge: blood_red.Digest) -> Option<ChallengeRecord> fails { blood_red.Error }
+}
+
+/// The site passkeys belong to.
+pub struct Site { priv rp_id: str, priv origin: str }
+
+/// `rp_id` is the domain, like `example.com`. `origin` is the exact page origin, like
+/// `https://login.example.com`, and must be HTTPS on that domain or below it.
+pub fn Site.new(rp_id: str, origin: str) -> Site fails { blood_red.Error } {
+    let scheme = "https://"
+    if rp_id.len() == 0 || rp_id.len() > 253 || !std.text.starts_with(origin, scheme) { fail blood_red.Error.Config }
+    let id: [u8] = rp_id
+    let dotted = false
+    for i in 0..id.len() {
+        let c = id[i]
+        if c == '.' { dotted = true }
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { fail blood_red.Error.Config }
+    }
+    if !dotted || id[0] == '.' || id[id.len() - 1] == '.' { fail blood_red.Error.Config }
+    let whole: [u8] = origin
+    let host: [u8] = whole[scheme.len()..whole.len()]
+    for i in 0..host.len() {
+        let c = host[i]
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == ':') { fail blood_red.Error.Config }
+    }
+    let name = host[0..std.bytes.find_byte(host, 0, host.len(), ':')]
+    if name.len() < id.len() || !std.bytes.eq(name[name.len() - id.len()..name.len()], id) { fail blood_red.Error.Config }
+    if name.len() > id.len() && name[name.len() - id.len() - 1] != '.' { fail blood_red.Error.Config }
+    Site { rp_id: rp_id.clone(), origin: origin.clone() }
+}
+
+/// Makes a challenge, stores its hash and returns the text to send to the browser, which decodes
+/// it from base64url. Registration must name the signed-in account it adds a passkey to.
+pub fn begin(purpose: Purpose, subject: Option<str>, now: i64) -> str needs { ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    if now <= 0 || (purpose is .Register && subject is .None) { fail blood_red.Error.Config }
+    let text = blood_red.new_secret()?
+    ChallengeStore.put(ChallengeRecord {
+        challenge: blood_red.digest_of("webauthn", text)?, purpose, subject: subject.clone(), expires_at: now + CHALLENGE_TTL,
+    })?
+    text
+}
+
+@derive(Copy, Eq, Show)
+pub enum PublicKey {
+    /// Uncompressed P-256 point, 65 bytes.
+    Es256([u8; 65]),
+    Ed25519([u8; 32]),
+}
+
+/// A registered passkey. None of it is secret. Keep `id` unique across all accounts.
+@derive(Eq, Show)
+pub struct Credential {
+    pub id: Vec<u8>
+    pub subject: str
+    pub key: PublicKey
+    pub sign_count: u32
+}
+
+priv const FLAG_USER_PRESENT: u8 = 0x01
+priv const FLAG_USER_VERIFIED: u8 = 0x04
+priv const FLAG_BACKUP_ELIGIBLE: u8 = 0x08
+priv const FLAG_BACKED_UP: u8 = 0x10
+priv const FLAG_ATTESTED: u8 = 0x40
+priv const FLAG_EXTENSIONS: u8 = 0x80
+
+priv const COSE_ES256: [u8; 10] = [0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]
+priv const COSE_ES256_Y: [u8; 3] = [0x22, 0x58, 0x20]
+priv const COSE_ED25519: [u8; 10] = [0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20]
+
+/// Reads the COSE key that ends a registration, taking only the two canonical encodings.
+priv fn read_key(cose: [u8]) -> Option<PublicKey> {
+    if cose.len() == 77 && std.bytes.starts_with(cose, COSE_ES256) && std.bytes.eq(cose[42..45], COSE_ES256_Y) {
+        let point: [u8; 65] = [0u8; 65]
+        point[0] = 0x04
+        for i in 0..32 { point[1 + i] = cose[10 + i]; point[33 + i] = cose[45 + i] }
+        if !tls.ec_point_valid(.P256, point) { return .None }
+        return .Some(.Es256(point))
+    }
+    if cose.len() == 42 && std.bytes.starts_with(cose, COSE_ED25519) {
+        let key: [u8; 32] = [0u8; 32]
+        for i in 0..32 { key[i] = cose[10 + i] }
+        return .Some(.Ed25519(key))
+    }
+    .None
+}
+
+/// Checks the site hash and flags. User presence and user verification are both required.
+priv fn check_auth_data(site: Site, data: [u8]) -> u32 fails { blood_red.Error } {
+    if data.len() < 37 || data.len() > 2048 { fail blood_red.Error.Rejected }
+    let want = std.crypto.sha256(site.rp_id)
+    if !std.crypto.ct_eq(want, data[0..32]) { fail blood_red.Error.Rejected }
+    let flags = data[32]
+    if flags & FLAG_USER_PRESENT == 0 || flags & FLAG_USER_VERIFIED == 0 { fail blood_red.Error.Rejected }
+    if flags & FLAG_BACKED_UP != 0 && flags & FLAG_BACKUP_ELIGIBLE == 0 { fail blood_red.Error.Rejected }
+    std.bytes.load_u32_be(data, 33)
+}
+
+priv struct ClientData { priv kind: str, priv challenge: str, priv origin: str, priv cross_origin: bool }
+
+priv fn read_client_data(raw: [u8]) -> ClientData fails { std.json.Bad, blood_red.Error } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let kind: Option<str> = .None
+    let challenge: Option<str> = .None
+    let origin: Option<str> = .None
+    let cross: Option<bool> = .None
+    while true {
+        let .Some(raw_key) = p.next_field_key()? else { break }
+        let key = std.json.key_str(raw_key)?
+        if key == "type" {
+            if kind is .Some(_) { fail blood_red.Error.Rejected }
+            kind = .Some(p.read_str()?)
+        } else if key == "challenge" {
+            if challenge is .Some(_) { fail blood_red.Error.Rejected }
+            challenge = .Some(p.read_str()?)
+        } else if key == "origin" {
+            if origin is .Some(_) { fail blood_red.Error.Rejected }
+            origin = .Some(p.read_str()?)
+        } else if key == "crossOrigin" {
+            if cross is .Some(_) { fail blood_red.Error.Rejected }
+            cross = .Some(p.read_bool()?)
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() { fail blood_red.Error.Rejected }
+    ClientData {
+        kind: kind ?? fail blood_red.Error.Rejected,
+        challenge: challenge ?? fail blood_red.Error.Rejected,
+        origin: origin ?? fail blood_red.Error.Rejected,
+        cross_origin: cross ?? false,
+    }
+}
+
+/// Spends the challenge first, so a failed attempt can't be retried with it, then checks the rest.
+priv fn check_client_data(site: Site, raw: [u8], purpose: Purpose, now: i64) -> ChallengeRecord needs { ChallengeStore } fails { blood_red.Error } {
+    if raw.len() > 4096 { fail blood_red.Error.Rejected }
+    let c = read_client_data(raw) catch {
+        std.json.Bad { .. } => fail blood_red.Error.Rejected
+        _ => ?
+    }
+    let .Some(record) = ChallengeStore.take(blood_red.digest_of("webauthn", c.challenge)?)? else { fail blood_red.Error.Rejected }
+    let want = match purpose { .Register => "webauthn.create", .SignIn => "webauthn.get" }
+    if record.purpose != purpose || now >= record.expires_at || now < record.expires_at - CHALLENGE_TTL { fail blood_red.Error.Rejected }
+    if c.kind != want || c.origin != site.origin || c.cross_origin { fail blood_red.Error.Rejected }
+    record
+}
+
+/// Finishes adding a passkey to `subject`, who must already be signed in. Save the result only if
+/// no account has its `id` yet, and tell the user a passkey was added.
+pub fn finish_registration(site: Site, subject: str, client_data: [u8], auth_data: [u8], now: i64) -> Credential needs { ChallengeStore } fails { blood_red.Error } {
+    let record = check_client_data(site, client_data, .Register, now)?
+    let .Some(owner) = record.subject else { fail blood_red.Error.Rejected }
+    if owner != subject { fail blood_red.Error.Rejected }
+    let sign_count = check_auth_data(site, auth_data)?
+    let flags = auth_data[32]
+    // No extensions are requested, so none may answer; the key must then be the last thing here.
+    if flags & FLAG_ATTESTED == 0 || flags & FLAG_EXTENSIONS != 0 || auth_data.len() < 55 { fail blood_red.Error.Rejected }
+    let id_len = std.bytes.load_u16_be(auth_data, 53).to_u64()
+    if id_len < 16 || id_len > 1023 || auth_data.len() < 55 + id_len { fail blood_red.Error.Rejected }
+    let .Some(key) = read_key(auth_data[55 + id_len..auth_data.len()]) else { fail blood_red.Error.Rejected }
+    Credential { id: std.slice.to_vec(auth_data[55..55 + id_len]), subject: subject.clone(), key, sign_count }
+}
+
+/// Finishes a sign-in with `credential`, the one stored under the id the browser sent. Returns the
+/// new sign count: save it, then call `blood_red.start_session` with `.Passkey`.
+pub fn finish_sign_in(site: Site, credential: Credential, client_data: [u8], auth_data: [u8], signature: [u8], now: i64) -> u32 needs { ChallengeStore } fails { blood_red.Error } {
+    let record = check_client_data(site, client_data, .SignIn, now)?
+    if record.subject is .Some(who) && who != credential.subject { fail blood_red.Error.Rejected }
+    let count = check_auth_data(site, auth_data)?
+    if auth_data[32] & (FLAG_ATTESTED | FLAG_EXTENSIONS) != 0 || auth_data.len() != 37 { fail blood_red.Error.Rejected }
+    let signed = std.bytes.Bytes.with_capacity(auth_data.len() + 32)
+    signed.push_bytes(auth_data)
+    signed.push_bytes(std.crypto.sha256(client_data))
+    let valid = match credential.key {
+        .Es256(point) => (try tls.ecdsa_verify(.P256, point, std.crypto.sha256(signed.view_of()), signature)) is .Ok(_)
+        .Ed25519(key) => std.crypto.ed25519_verify_bytes(key, signed.view_of(), signature) is .Valid
+    }
+    if !valid { fail blood_red.Error.Rejected }
+    // A count that fails to rise means two copies of one authenticator (section 6.1.1). Synced
+    // passkeys always send 0.
+    if (count != 0 || credential.sign_count != 0) && count <= credential.sign_count { fail blood_red.Error.Rejected }
+    count
+}

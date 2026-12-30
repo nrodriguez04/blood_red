@@ -1,0 +1,8 @@
+/// blood_red: authentication for Blood. Experimental and unaudited; see SECURITY.md.
+Workspace {
+    toolchain: "0.0.27"
+    members: ["core", "passkey", "pg"]
+    grants: [
+        Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

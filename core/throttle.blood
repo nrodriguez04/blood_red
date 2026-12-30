@@ -1,0 +1,26 @@
+/// Slows password guessing. Pure bookkeeping: keep one `Attempts` per account and one per client
+/// address, and update them atomically with the attempt.
+namespace blood_red
+
+/// Failures allowed before delays start.
+pub const FREE_FAILURES: u32 = 5
+/// Longest delay, in seconds. It is a delay, not a lockout, so nobody can lock a user out for good.
+pub const MAX_DELAY: i64 = 900
+
+@derive(Copy, Eq, Show)
+pub struct Attempts { pub failures: u32 = 0, pub retry_at: i64 = 0 }
+
+/// Whether an attempt may go ahead at `now`. Check this before hashing the password.
+pub fn Attempts.allowed(a: Attempts, now: i64) -> bool { now >= a.retry_at }
+
+/// The state after a failure: 1 s after the sixth, doubling up to `MAX_DELAY`.
+pub fn Attempts.failed(a: Attempts, now: i64) -> Attempts {
+    let failures: u32 = if a.failures == std.u32.MAX { a.failures } else { a.failures + 1 }
+    if failures <= FREE_FAILURES { return Attempts { failures, retry_at: a.retry_at } }
+    let step = failures - FREE_FAILURES - 1
+    let delay: i64 = if step >= 10 { MAX_DELAY } else { 1i64 << step.to_i64() }
+    Attempts { failures, retry_at: now + (if delay > MAX_DELAY { MAX_DELAY } else { delay }) }
+}
+
+/// The state after a success.
+pub fn Attempts.succeeded(_a: Attempts) -> Attempts { Attempts {} }

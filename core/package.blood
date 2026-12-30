@@ -1,0 +1,9 @@
+/// Tokens, passwords, sessions and throttling. The only host access is the system random source.
+Package {
+    name: "blood_red"
+    caps: [.Random]
+    deps: [
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "jwt", source: .Blood, caps: [] }
+    ]
+}

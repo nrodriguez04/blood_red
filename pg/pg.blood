@@ -1,0 +1,60 @@
+/// PostgreSQL connections that always use verified TLS.
+///
+/// `pkg/pg` defaults to `SslMode.Prefer`: anyone on the network path can answer "no TLS" and the
+/// connection carries on in plaintext, where they can also ask for a SCRAM proof made with one
+/// PBKDF2 round and crack it cheaply. Here the TLS mode isn't a setting. The server proves its
+/// identity by certificate before any password exchange, which closes both routes. The missing
+/// round minimum itself is fixed by upstream/0002-pg-scram-min-iterations.patch.
+namespace blood_red.pg
+
+/// Where to connect. There is no TLS option on purpose.
+pub struct Database {
+    /// A DNS name, matched against the server's certificate. IP addresses are refused.
+    pub host: str
+    pub port: u16 = 5432
+    pub user: str
+    pub password: str
+    pub database: str
+    pub application_name: str = "blood_red"
+}
+
+impl std.Show for Database {
+    fn show(x: Self, mut s: str) {
+        s.push("Database { host: ")
+        s.push(x.host)
+        s.push(", password: <REDACTED> }")
+    }
+}
+
+/// The settings `connect` uses: always `SslMode.VerifyFull`.
+pub fn secure_config(db: Database) -> pg.Config fails { blood_red.pg.Error } {
+    if db.password.len() == 0 { fail blood_red.pg.Error.EmptyPassword }
+    let name = tls.ServerName.parse(db.host) catch { _ => fail blood_red.pg.Error.BadHost }
+    if !(name is tls.ServerName.Dns { .. }) { fail blood_red.pg.Error.BadHost }
+    pg.Config {
+        host: db.host.clone(), port: db.port, user: db.user.clone(), password: db.password.clone(),
+        database: db.database.clone(), application_name: db.application_name.clone(), sslmode: .VerifyFull,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// `host` isn't a DNS name.
+    BadHost,
+    /// `password` is empty.
+    EmptyPassword,
+}
+
+/// Connects using the system's trusted certificate authorities.
+pub fn connect(db: Database) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { blood_red.pg.Error, pg.Error } {
+    pg.connect(secure_config(db)?)?
+}
+
+/// Connects trusting only `roots`. Best for a private database: use just its own authority.
+pub fn connect_with_roots(db: Database, move roots: tls.TrustStore) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls }
+    fails { blood_red.pg.Error, pg.Error } {
+    pg.connect_with_roots(secure_config(db)?, move roots)?
+}

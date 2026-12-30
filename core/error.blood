@@ -1,0 +1,22 @@
+/// Failures reported by `blood_red`.
+///
+/// Variants say what the server should do, not why a credential was refused, so they are safe to
+/// map straight to a response. None carries a secret.
+namespace blood_red
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A setting is missing or weaker than this package allows. Fix it before starting.
+    Config,
+    /// The credential was refused. The reason is deliberately not given.
+    Rejected,
+    /// A spent refresh token was presented again. Its whole session has been revoked: treat this
+    /// as theft, log it and make the user sign in.
+    Reused,
+    /// The system random source failed. Nothing was issued.
+    Randomness,
+    /// The cryptography backend failed. Nothing was issued.
+    Crypto,
+    /// The store failed. Nothing was issued.
+    Store,
+}
