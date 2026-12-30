@@ -1,14 +1,15 @@
 # blood_red
 
-Authentication for [Blood](https://blood-lang.org): passkeys, passwords, sessions and access tokens,
-with the unsafe options left out.
+Authentication for [Blood](https://blood-lang.org): passkeys, account recovery, passwords, sessions
+and access tokens, with the unsafe options left out.
 
 > **Experimental and unaudited. Don't protect real accounts with it yet.** See [SECURITY.md](SECURITY.md).
 
 | Package | What it does |
 | --- | --- |
 | `blood_red` (`core/`) | Access tokens, password hashing, refresh sessions with theft detection, guess throttling |
-| `blood_red.passkey` (`passkey/`) | WebAuthn registration and sign-in, ES256 and Ed25519 |
+| `blood_red.passkey` (`passkey/`) | WebAuthn registration and sign-in, ES256 and Ed25519; account recovery |
+| `blood_red.store` (`store/`) | All of it on PostgreSQL: atomic stores and whole sign-up, sign-in and passkey flows |
 | `blood_red.pg` (`pg/`) | PostgreSQL connections that can't fall back to plaintext |
 
 ## Use it
@@ -22,18 +23,35 @@ let who = v.verify(token, now)?
 if !who.is_fresh(.Passkey, 300, now) { return ask_to_sign_in_again() }
 ```
 
-Sign in with a passkey, then start a session:
+Run the whole thing on PostgreSQL. Load `store/schema.sql`, then provide the stores over any `sql.Db`:
 
 ```blood
-let site = blood_red.passkey.Site.new("example.com", "https://login.example.com")?
-let challenge = blood_red.passkey.begin(.SignIn, .None, now)?
-// The browser signs the challenge and sends back three byte strings.
-let count = blood_red.passkey.finish_sign_in(site, credential, client_data, auth_data, signature, now)?
-let session = blood_red.start_session(credential.subject, .Passkey, now)?
+provide { sql.pg.Open(sql.pg.PoolConfig { pg: blood_red.pg.secure_config(db)? }) } {
+    provide { blood_red.store.Sessions, blood_red.store.Challenges, blood_red.store.Recoveries } {
+        let site = blood_red.passkey.Site.new("example.com", "https://login.example.com")?
+        let challenge = blood_red.passkey.begin(.SignIn, .None, now)?
+        // The browser signs the challenge and sends back the passkey's id and three byte strings.
+        let session = blood_red.store.sign_in(site, id, client_data, auth_data, signature, now)?
+    }
+}
 ```
 
-You provide two stores, `SessionStore` and `ChallengeStore`, and a `crypto.Crypto` backend. Blood's
-own backend is called `crypto.Unaudited`; the name is accurate.
+`crypto.Crypto` and `tls.Tls` need backends. Blood's own are called `crypto.Unaudited` and
+`tls.Unaudited`; the names are accurate.
+
+## Recover an account
+
+For someone who has lost every passkey:
+
+1. Earlier, `new_recovery_codes` gave them ten codes to print.
+2. `start_recovery` spends one. You send a "this wasn't me" link to every contact.
+3. After 24 hours, `recovery_link` makes a finish link. You send it to the verified address. It lasts
+   a day.
+4. `recovery_challenge` and `finish_recovery` register a new passkey. Every old passkey, password,
+   code and session is removed in the same transaction.
+
+`stop_recovery` and `cancel_recovery` end it at any point. This follows the two-code option for AAL2
+in [NIST SP 800-63B-4 section 4.2](https://pages.nist.gov/800-63-4/sp800-63b.html), plus the wait.
 
 ## Fixes for three problems in Blood's packages
 
@@ -54,5 +72,6 @@ Needs Blood 0.0.27 and `clang`.
 ```sh
 blood check
 blood lint
-blood test --release
+blood test --release --skip-tag db
+store/test-db.sh   # needs PostgreSQL 14 or later and openssl
 ```

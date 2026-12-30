@@ -1,0 +1,16 @@
+/// A test program: store/test-db.sh runs sixteen copies at once to race the stores.
+Package {
+    name: "blood_red.race"
+    entry: "blood_red.race.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "blood_red", caps: [.Random] }
+        Dep { name: "blood_red.passkey", caps: [.Fs, .Random] }
+        Dep { name: "blood_red.pg", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "blood_red.store", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

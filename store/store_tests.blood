@@ -1,0 +1,252 @@
+/// End-to-end tests on a real PostgreSQL over verified TLS. Run them with store/test-db.sh.
+namespace blood_red.store
+
+priv const NOW: i64 = 1_800_000_000
+priv const DAY: i64 = 86400
+priv const ORIGIN: str = "https://login.example.test"
+
+priv fn db_config() -> sql.pg.PoolConfig needs { std.sys.Env } fails { blood_red.pg.Error, std.Malformed, std.Overflow, NotFound } {
+    let password = std.sys.Env.var("BLOOD_RED_DB_PASSWORD") ?? fail NotFound {}
+    let port = std.num.parse_u32(std.sys.Env.var("BLOOD_RED_DB_PORT") ?? fail NotFound {})?
+    let db = blood_red.pg.Database { host: "localhost", port: port.to_u16(), user: "app", password, database: "postgres" }
+    sql.pg.PoolConfig { pg: blood_red.pg.secure_config(db)? }
+}
+
+priv fn db_roots() -> tls.TrustStore needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, tls.Error, NotFound } {
+    tls.TrustStore.from_pem(std.sys.Fs.read(std.sys.Env.var("BLOOD_RED_DB_CA") ?? fail NotFound {})?)?
+}
+
+priv fn site() -> blood_red.passkey.Site fails { blood_red.Error } { blood_red.passkey.Site.new("example.test", ORIGIN)? }
+
+priv fn client(kind: str, challenge: str) -> str { "{\"type\":\"${kind}\",\"challenge\":\"${challenge}\",\"origin\":\"${ORIGIN}\"}" }
+
+/// A software Ed25519 authenticator holding one passkey.
+priv struct Key { priv id: Vec<u8>, priv seed: [u8; 32] }
+
+priv fn new_key() -> Key needs { std.sys.Random } fails { blood_red.Error } {
+    let seed: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut seed, blood_red.random_bytes(32)?)
+    Key { id: blood_red.random_bytes(16)?, seed }
+}
+
+priv fn auth_data(flags: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.sha256("example.test"))
+    out.push(flags)
+    out.push_u32_be(0)
+    out
+}
+
+priv fn Key.create(k: Key) -> Vec<u8> {
+    let out = auth_data(0x45)
+    out.push_bytes([0u8; 16])
+    out.push_u16_be(16)
+    out.push_bytes(k.id)
+    out.push_bytes([0xa4u8, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20])
+    out.push_bytes(std.crypto.ed25519_public(k.seed))
+    out
+}
+
+priv fn enter(k: Key, now: i64) -> blood_red.Session needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    let cd = client("webauthn.get", blood_red.passkey.begin(.SignIn, .None, now)?)
+    let data = auth_data(0x05)
+    let msg = data.clone()
+    msg.push_bytes(std.crypto.sha256(cd))
+    blood_red.store.sign_in(site()?, k.id, cd, data, std.crypto.ed25519_sign_bytes(k.seed, msg), now)?
+}
+
+priv fn join(k: Key, now: i64) -> str needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    let subject = blood_red.new_secret()?
+    let ch = blood_red.passkey.begin(.Register, .Some(subject.clone()), now)?
+    blood_red.store.sign_up(site()?, subject, client("webauthn.create", ch), k.create(), now)?
+    subject
+}
+
+priv fn who(s: blood_red.Session, now: i64) -> blood_red.Principal {
+    blood_red.Principal { subject: s.subject.clone(), session: s.id.clone(), token_id: "t", auth_time: s.auth_time, assurance: s.assurance, expires_at: now + 300 }
+}
+
+priv fn attach(k: Key, p: blood_red.Principal, now: i64) needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    let ch = blood_red.passkey.begin(.Register, .Some(p.subject.clone()), now)?
+    blood_red.store.add_passkey(site()?, p, client("webauthn.create", ch), k.create(), now)?
+}
+
+@tag("db")
+test "passkey sign-up, sign-in, refresh and theft detection" {
+    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
+    provide { blood_red.store.Sessions, blood_red.store.Challenges } {
+        let k = new_key()?
+        let subject = join(k, NOW)?
+        let s = enter(k, NOW)?
+        assert s.subject == subject
+        assert s.assurance is .Passkey
+        // The same passkey can't open a second account.
+        assert (try join(k, NOW)) is .Err(.Rejected)
+        assert (try enter(new_key()?, NOW)) is .Err(.Rejected)
+        let s2 = blood_red.refresh_session(s.refresh_token, NOW + 5)?
+        assert s2.id == s.id
+        assert (try blood_red.refresh_session(s.refresh_token, NOW + 6)) is .Err(.Reused)
+        assert (try blood_red.refresh_session(s2.refresh_token, NOW + 7)) is .Err(.Rejected)
+        assert blood_red.SessionStore.is_revoked(s.id)?
+        // Nothing readable is stored.
+        assert sql"SELECT count(*) FROM auth_session WHERE id = ${s.refresh_token}".scalar<i64>()? == 0
+    }}}
+}
+
+@tag("db")
+test "a password works until the first passkey, then it's gone" {
+    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
+    provide { blood_red.store.Sessions, blood_red.store.Challenges } {
+        let pw = blood_red.Passwords.new([7u8; 32])?
+        defer pw.wipe()
+        let subject = blood_red.new_secret()?
+        let addr = blood_red.new_secret()?
+        let good = "correct horse battery"
+        blood_red.store.sign_up_with_password(pw, subject, good)?
+        assert (try blood_red.store.sign_up_with_password(pw, subject, good)) is .Err(.Rejected)
+        assert (try blood_red.store.sign_in_with_password(pw, subject, "wrong horse battery", addr, NOW)) is .Err(.Rejected)
+        let thief = blood_red.store.sign_in_with_password(pw, subject, good, addr, NOW)?
+        let s = blood_red.store.sign_in_with_password(pw, subject, good, addr, NOW)?
+        let k = new_key()?
+        assert (try attach(k, who(s, NOW), NOW + 301)) is .Err(.Rejected)
+        attach(k, who(s, NOW), NOW + 10)?
+        assert (try blood_red.store.sign_in_with_password(pw, subject, good, addr, NOW + 20)) is .Err(.Rejected)
+        assert blood_red.SessionStore.is_revoked(thief.id)?
+        assert !blood_red.SessionStore.is_revoked(s.id)?
+        // The password session can't add a second passkey now.
+        assert (try attach(new_key()?, who(s, NOW), NOW + 20)) is .Err(.Rejected)
+        assert enter(k, NOW + 30)?.subject == subject
+    }}}
+}
+
+@tag("db")
+test "guesses are throttled per account and per address" {
+    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
+    provide { blood_red.store.Sessions } {
+        let pw = blood_red.Passwords.new([7u8; 32])?
+        defer pw.wipe()
+        let subject = blood_red.new_secret()?
+        let addr = blood_red.new_secret()?
+        let good = "correct horse battery"
+        blood_red.store.sign_up_with_password(pw, subject, good)?
+        for _k in 0..8 { let _ = blood_red.store.sign_in_with_password(pw, subject, good, addr, NOW)? }
+        for _k in 0..6 { assert (try blood_red.store.sign_in_with_password(pw, subject, "wrong horse battery", blood_red.new_secret()?, NOW)) is .Err(.Rejected) }
+        // Even the right password from a new address must wait now.
+        assert (try blood_red.store.sign_in_with_password(pw, subject, good, blood_red.new_secret()?, NOW)) is .Err(.Rejected)
+        assert blood_red.store.sign_in_with_password(pw, subject, good, blood_red.new_secret()?, NOW + 1)?.subject == subject
+        // One address guessing at many accounts is stopped too.
+        let key = blood_red.new_secret()?
+        for _k in 0..6 { assert blood_red.store.charge(key, NOW)? }
+        assert !blood_red.store.charge(key, NOW)?
+        assert blood_red.store.charge(key, NOW + DAY + 1)?
+    }}}
+}
+
+@tag("db")
+test "recovery replaces every way in and signs everyone out" {
+    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
+    provide { blood_red.store.Sessions, blood_red.store.Challenges, blood_red.store.Recoveries } {
+        let lost = new_key()?
+        let subject = join(lost, NOW)?
+        let s = enter(lost, NOW)?
+        let first = blood_red.passkey.new_recovery_codes(who(s, NOW), NOW)?
+        let codes = blood_red.passkey.new_recovery_codes(who(s, NOW), NOW)?
+        // Making new codes cancels the old ones.
+        assert (try blood_red.passkey.start_recovery(subject, first[0], NOW)) is .Err(.Rejected)
+        assert (try blood_red.passkey.start_recovery("nobody", codes[0], NOW)) is .Err(.Rejected)
+        let n = blood_red.passkey.start_recovery(subject, codes[0], NOW)?
+        assert (try blood_red.passkey.start_recovery(subject, codes[0], NOW)) is .Err(.Rejected)
+        assert (try blood_red.passkey.recovery_link(subject, NOW + DAY - 1)) is .Err(.Rejected)
+        assert blood_red.passkey.cancel_recovery(n.cancel_token)? == subject
+        assert (try blood_red.passkey.recovery_link(subject, NOW + DAY)) is .Err(.Rejected)
+        assert (try blood_red.passkey.start_recovery(subject, codes[1], NOW)) is .Err(.Rejected)
+        // Again, and this time nobody objects.
+        let again = blood_red.passkey.new_recovery_codes(who(s, NOW), NOW)?
+        let _ = blood_red.passkey.start_recovery(subject, again[3], NOW)?
+        assert !blood_red.SessionStore.is_revoked(s.id)?
+        let now = NOW + DAY
+        let link = blood_red.passkey.recovery_link(subject, now)?
+        assert (try blood_red.passkey.recovery_link(subject, now + 3599)) is .Err(.Rejected)
+        // A passkey that belongs to someone else changes nothing.
+        let taken = new_key()?
+        let _ = join(taken, now)?
+        let ch1 = blood_red.passkey.recovery_challenge(link, now)?
+        assert (try blood_red.passkey.finish_recovery(site()?, link, client("webauthn.create", ch1), taken.create(), now)) is .Err(.Rejected)
+        assert !blood_red.SessionStore.is_revoked(s.id)?
+        let fresh = new_key()?
+        let ch2 = blood_red.passkey.recovery_challenge(link, now)?
+        let _ = blood_red.passkey.finish_recovery(site()?, link, client("webauthn.create", ch2), fresh.create(), now)?
+        assert blood_red.SessionStore.is_revoked(s.id)?
+        assert (try blood_red.refresh_session(s.refresh_token, now)) is .Err(.Rejected)
+        assert (try enter(lost, now)) is .Err(.Rejected)
+        assert enter(fresh, now)?.subject == subject
+        assert (try blood_red.passkey.start_recovery(subject, again[4], now)) is .Err(.Rejected)
+        assert (try blood_red.passkey.recovery_challenge(link, now)) is .Err(.Rejected)
+    }}}
+}
+
+@tag("db")
+test "a lost passkey can be removed but the last one can't" {
+    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
+    provide { blood_red.store.Sessions, blood_red.store.Challenges } {
+        let a = new_key()?
+        let b = new_key()?
+        let _ = join(a, NOW)?
+        let s = enter(a, NOW)?
+        assert (try blood_red.store.remove_passkey(who(s, NOW), a.id, NOW)) is .Err(.Rejected)
+        assert enter(a, NOW)?.subject == s.subject
+        attach(b, who(s, NOW), NOW)?
+        let other = new_key()?
+        let _ = join(other, NOW)?
+        assert (try blood_red.store.remove_passkey(who(s, NOW), other.id, NOW)) is .Err(.Rejected)
+        blood_red.store.remove_passkey(who(s, NOW), a.id, NOW)?
+        assert (try enter(a, NOW)) is .Err(.Rejected)
+        assert blood_red.SessionStore.is_revoked(s.id)?
+        // A token from the revoked session can't change anything, though it hasn't expired.
+        assert (try attach(new_key()?, who(s, NOW), NOW)) is .Err(.Rejected)
+        let sb = enter(b, NOW)?
+        blood_red.store.purge(NOW + 1)?
+        assert blood_red.refresh_session(sb.refresh_token, NOW + 2)?.id == sb.id
+        blood_red.store.purge(NOW + blood_red.SESSION_MAX_TTL)?
+        assert (try blood_red.refresh_session(sb.refresh_token, NOW + 3)) is .Err(.Rejected)
+    }}}
+}
+
+@tag("db")
+test "a sign-in checked before the passkey was removed or used can't finish after" {
+    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
+    provide { blood_red.store.Sessions, blood_red.store.Challenges } {
+        let a = new_key()?
+        let _ = join(a, NOW)?
+        let c = blood_red.store.find_passkey(a.id)? ?? fail NotFound {}
+        // Two sign-ins with the same rising count: only the first may finish.
+        assert sign_in_tx(c, 5, NOW)?.subject == c.subject
+        assert (try sign_in_tx(c, 5, NOW)) is .Err(.Rejected)
+        let _ = sql"DELETE FROM auth_credential WHERE id = ${a.id}".exec()?
+        assert (try sign_in_tx(c, 6, NOW)) is .Err(.Rejected)
+    }}}
+}
+
+@tag("db")
+test "one person's recovery link doesn't fit another's challenge" {
+    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
+    provide { blood_red.store.Sessions, blood_red.store.Challenges, blood_red.store.Recoveries } {
+        let links: Vec<str> = []
+        for _k in 0..2 {
+            let k = new_key()?
+            let subject = join(k, NOW)?
+            let codes = blood_red.passkey.new_recovery_codes(who(enter(k, NOW)?, NOW), NOW)?
+            let _ = blood_red.passkey.start_recovery(subject, codes[0], NOW)?
+            links.push(blood_red.passkey.recovery_link(subject, NOW + DAY)?)
+        }
+        let ch = blood_red.passkey.recovery_challenge(links[0], NOW + DAY)?
+        assert (try blood_red.passkey.finish_recovery(site()?, links[1], client("webauthn.create", ch), new_key()?.create(), NOW + DAY)) is .Err(.Rejected)
+    }}}
+}

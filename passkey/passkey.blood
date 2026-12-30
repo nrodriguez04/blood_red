@@ -10,7 +10,7 @@ namespace blood_red.passkey
 pub const CHALLENGE_TTL: i64 = 300
 
 @derive(Copy, Eq, Show)
-pub enum Purpose { Register, SignIn }
+pub enum Purpose { Register, SignIn, Recover }
 
 /// An outstanding challenge as stored: never the challenge itself.
 @derive(Eq, Show)
@@ -23,7 +23,7 @@ pub struct ChallengeRecord {
 }
 
 /// Where outstanding challenges live. `take` must be atomic across every server.
-pub shareable service ChallengeStore {
+pub service ChallengeStore {
     fn put(record: ChallengeRecord) fails { blood_red.Error }
     /// Deletes a challenge and returns it, so it can be used once at most.
     fn take(challenge: blood_red.Digest) -> Option<ChallengeRecord> fails { blood_red.Error }
@@ -58,9 +58,15 @@ pub fn Site.new(rp_id: str, origin: str) -> Site fails { blood_red.Error } {
 }
 
 /// Makes a challenge, stores its hash and returns the text to send to the browser, which decodes
-/// it from base64url. Registration must name the signed-in account it adds a passkey to.
+/// it from base64url. Registration must name the account it adds a passkey to. Recovery challenges
+/// come from `recovery_challenge` instead.
 pub fn begin(purpose: Purpose, subject: Option<str>, now: i64) -> str needs { ChallengeStore, std.sys.Random } fails { blood_red.Error } {
-    if now <= 0 || (purpose is .Register && subject is .None) { fail blood_red.Error.Config }
+    if purpose is .Recover || (purpose is .Register && subject is .None) { fail blood_red.Error.Config }
+    new_challenge(purpose, subject, now)?
+}
+
+priv fn new_challenge(purpose: Purpose, subject: Option<str>, now: i64) -> str needs { ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    if now <= 0 { fail blood_red.Error.Config }
     let text = blood_red.new_secret()?
     ChallengeStore.put(ChallengeRecord {
         challenge: blood_red.digest_of("webauthn", text)?, purpose, subject: subject.clone(), expires_at: now + CHALLENGE_TTL,
@@ -168,7 +174,7 @@ priv fn check_client_data(site: Site, raw: [u8], purpose: Purpose, now: i64) -> 
         _ => ?
     }
     let .Some(record) = ChallengeStore.take(blood_red.digest_of("webauthn", c.challenge)?)? else { fail blood_red.Error.Rejected }
-    let want = match purpose { .Register => "webauthn.create", .SignIn => "webauthn.get" }
+    let want = match purpose { .Register | .Recover => "webauthn.create", .SignIn => "webauthn.get" }
     if record.purpose != purpose || now >= record.expires_at || now < record.expires_at - CHALLENGE_TTL { fail blood_red.Error.Rejected }
     if c.kind != want || c.origin != site.origin || c.cross_origin { fail blood_red.Error.Rejected }
     record
@@ -180,6 +186,11 @@ pub fn finish_registration(site: Site, subject: str, client_data: [u8], auth_dat
     let record = check_client_data(site, client_data, .Register, now)?
     let .Some(owner) = record.subject else { fail blood_red.Error.Rejected }
     if owner != subject { fail blood_red.Error.Rejected }
+    read_registration(site, subject, auth_data)?
+}
+
+/// Reads the new passkey out of a registration's authenticator data.
+priv fn read_registration(site: Site, subject: str, auth_data: [u8]) -> Credential fails { blood_red.Error } {
     let sign_count = check_auth_data(site, auth_data)?
     let flags = auth_data[32]
     // No extensions are requested, so none may answer; the key must then be the last thing here.

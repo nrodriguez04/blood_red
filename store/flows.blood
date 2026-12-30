@@ -1,0 +1,174 @@
+/// Whole flows: sign up, sign in, add and remove passkeys. Passkeys come first: the moment an account
+/// has one, its password is deleted, so there's nothing weaker left to attack.
+namespace blood_red.store
+
+@derive(sql.Row)
+priv struct CredentialRow { pub subject: str, pub public_key: Vec<u8>, pub sign_count: i64 }
+
+priv fn db_error(e: sql.Error) -> blood_red.Error { if e is .UniqueViolation { .Rejected } else { .Store } }
+
+/// The stored passkey with this id, if any.
+pub fn find_passkey(id: [u8]) -> Option<blood_red.passkey.Credential> needs { sql.Db } fails { blood_red.Error } {
+    if id.len() < 16 || id.len() > 1023 { return .None }
+    let row = sql"SELECT subject, public_key, sign_count FROM auth_credential WHERE id = ${std.slice.to_vec(id)}".query_opt<CredentialRow>() catch { e => fail db_error(e) }
+    let .Some(r) = row else { return .None }
+    if r.sign_count < 0 || r.sign_count > 4294967295 { fail blood_red.Error.Store }
+    let key: blood_red.passkey.PublicKey = if r.public_key.len() == 65 {
+        let p: [u8; 65] = [0u8; 65]
+        let _ = std.slice.copy_bytes(mut p, r.public_key)
+        blood_red.passkey.PublicKey.Es256(p)
+    } else if r.public_key.len() == 32 {
+        let k: [u8; 32] = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut k, r.public_key)
+        blood_red.passkey.PublicKey.Ed25519(k)
+    } else { fail blood_red.Error.Store }
+    .Some(blood_red.passkey.Credential { id: std.slice.to_vec(id), subject: r.subject.clone(), key, sign_count: r.sign_count.to_u32() })
+}
+
+/// Creates an account whose only way in is a passkey. Pick `subject` yourself, as a random id: it's
+/// permanent and must never be an email address. Start with `begin(.Register, .Some(subject), now)`.
+pub fn sign_up(site: blood_red.passkey.Site, subject: str, client_data: [u8], auth_data: [u8], now: i64)
+    needs { sql.Db, blood_red.passkey.ChallengeStore } fails { blood_red.Error } {
+    let c = blood_red.passkey.finish_registration(site, subject, client_data, auth_data, now)?
+    sign_up_tx(c) catch { e => fail db_error(e) }
+}
+
+priv fn sign_up_tx(c: blood_red.passkey.Credential) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO auth_account (subject) VALUES (${c.subject})")?
+        credential_insert(tx, c)?
+    })?
+}
+
+/// Creates an account with a password. Move the user to a passkey as soon as you can.
+pub fn sign_up_with_password(passwords: blood_red.Passwords, subject: str, password: str)
+    needs { sql.Db, crypto.Crypto, std.sys.Random } fails { blood_red.Error } {
+    let hash = passwords.hash(password)?
+    let _ = sql"INSERT INTO auth_account (subject, password) VALUES (${subject}, ${hash})".exec() catch { e => fail db_error(e) }
+}
+
+/// Signs in with a passkey and starts a session.
+pub fn sign_in(site: blood_red.passkey.Site, id: [u8], client_data: [u8], auth_data: [u8], signature: [u8], now: i64) -> blood_red.Session
+    needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    let .Some(c) = find_passkey(id)? else { fail blood_red.Error.Rejected }
+    let count = blood_red.passkey.finish_sign_in(site, c, client_data, auth_data, signature, now)?
+    sign_in_tx(c, count, now)?
+}
+
+/// How every transaction below ends when it doesn't succeed.
+priv fn ended(rejected: bool) -> blood_red.Error { if rejected { .Rejected } else { .Store } }
+
+priv fn sign_in_tx(c: blood_red.passkey.Credential, count: u32, now: i64) -> blood_red.Session needs { sql.Db, std.sys.Random } fails { blood_red.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> blood_red.Session {
+        let known = lock_account(tx, c.subject)?
+        // Look again under the lock: the passkey may have been removed or used meanwhile.
+        let n = count.to_i64()
+        let used = tx.exec(sql"UPDATE auth_credential SET sign_count = ${n} WHERE id = ${c.id} AND subject = ${c.subject} AND (sign_count < ${n} OR (sign_count = 0 AND ${n} = 0))")?
+        if !known || used != 1 { fail blood_red.Error.Rejected }
+        provide { sql.InTx(tx.id()), Sessions } { blood_red.start_session(c.subject, .Passkey, now)? }
+    }) catch {
+        blood_red.Error.Rejected => fail ended(true)
+        _ => fail ended(false)
+    }
+}
+
+/// Signs in with a password and starts a session. `client` is the caller's network address. Both
+/// the account and the address are throttled, and the attempt is counted before the password is
+/// looked at, so guesses sent all at once can't share one check. An account with a passkey has no
+/// password and always refuses.
+pub fn sign_in_with_password(passwords: blood_red.Passwords, subject: str, password: str, client: str, now: i64) -> blood_red.Session
+    needs { sql.Db, crypto.Crypto, std.sys.Random } fails { blood_red.Error } {
+    if subject.len() == 0 || subject.len() > 255 || client.len() > 255 { fail blood_red.Error.Rejected }
+    if !charge("client ${client}", now)? || !charge("account ${subject}", now)? { fail blood_red.Error.Rejected }
+    let stored = sql"SELECT password FROM auth_account WHERE subject = ${subject} AND password IS NOT NULL".scalar_opt<str>() catch { _ => fail blood_red.Error.Store }
+    if !passwords.verify(password, stored)? { fail blood_red.Error.Rejected }
+    let hash = stored ?? fail blood_red.Error.Rejected
+    let session = sql.tx_write(|mut tx: sql.Tx| -> blood_red.Session {
+        let _ = lock_account(tx, subject)?
+        // Look again under the lock: the password may have been removed or changed meanwhile.
+        if tx.scalar_opt<str>(sql"SELECT subject FROM auth_account WHERE subject = ${subject} AND password = ${hash}")? is .None { fail blood_red.Error.Rejected }
+        // The account's count is cleared. The address only gets this one attempt back: clearing it
+        // would let someone with a real account buy endless guesses at others.
+        let _ = tx.exec(sql"DELETE FROM auth_attempt WHERE key = ${"account ${subject}"}")?
+        let _ = tx.exec(sql"UPDATE auth_attempt SET failures = greatest(failures - 1, 0), retry_at = ${now} WHERE key = ${"client ${client}"}")?
+        provide { sql.InTx(tx.id()), Sessions } { blood_red.start_session(subject, .Password, now)? }
+    }) catch {
+        blood_red.Error.Rejected => fail ended(true)
+        _ => fail ended(false)
+    }
+    session
+}
+
+@derive(Copy, sql.Row)
+priv struct AttemptRow { pub failures: i64, pub retry_at: i64 }
+
+/// Seconds without an attempt after which a count starts over.
+priv const ATTEMPT_MEMORY: i64 = 86400
+
+/// Counts an attempt against `key` and says whether it may go ahead. Use it for anything else that
+/// can be guessed too, such as `start_recovery`.
+pub fn charge(key: str, now: i64) -> bool needs { sql.Db } fails { blood_red.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let _ = tx.exec(sql"INSERT INTO auth_attempt (key, failures, retry_at) VALUES (${key}, 0, 0) ON CONFLICT (key) DO NOTHING")?
+        let row = tx.query_one<AttemptRow>(sql"SELECT failures, retry_at FROM auth_attempt WHERE key = ${key} FOR UPDATE")?
+        let stale = row.retry_at + ATTEMPT_MEMORY <= now
+        let a = if stale { blood_red.Attempts {} } else { blood_red.Attempts { failures: std.num.min<i64>(row.failures, 1000000).to_u32(), retry_at: row.retry_at } }
+        if !a.allowed(now) { return false }
+        let next = a.failed(now)
+        let _ = tx.exec(sql"UPDATE auth_attempt SET failures = ${next.failures.to_i64()}, retry_at = ${std.num.max<i64>(next.retry_at, now)} WHERE key = ${key}")?
+        true
+    }) catch { _ => fail blood_red.Error.Store }
+}
+
+/// Adds a passkey to the signed-in account and deletes its password. The user must have signed in
+/// within 5 minutes, with a passkey if they have one. Start with `begin(.Register, ...)`, and tell
+/// the user afterwards.
+pub fn add_passkey(site: blood_red.passkey.Site, who: blood_red.Principal, client_data: [u8], auth_data: [u8], now: i64)
+    needs { sql.Db, blood_red.passkey.ChallengeStore } fails { blood_red.Error } {
+    if !who.is_fresh(.Password, 300, now) { fail blood_red.Error.Rejected }
+    let c = blood_red.passkey.finish_registration(site, who.subject, client_data, auth_data, now)?
+    let strong = who.assurance is .Passkey
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let known = lock_account(tx, c.subject)?
+        let has = tx.scalar<i64>(sql"SELECT count(*) FROM auth_credential WHERE subject = ${c.subject}")?
+        let live = tx.scalar_opt<str>(sql"SELECT id FROM auth_session WHERE id = ${who.session} AND subject = ${c.subject} AND NOT revoked")? is .Some(_)
+        if !known || !live || (has > 0 && !strong) { fail blood_red.Error.Rejected }
+        credential_insert(tx, c)?
+        let _ = tx.exec(sql"UPDATE auth_account SET password = NULL WHERE subject = ${c.subject}")?
+        // Whoever else knew the password may be signed in with it.
+        let _ = tx.exec(sql"UPDATE auth_session SET revoked = true WHERE subject = ${c.subject} AND id <> ${who.session}")?
+    }) catch {
+        blood_red.Error.Rejected | sql.Error.UniqueViolation => fail ended(true)
+        _ => fail ended(false)
+    }
+}
+
+/// Removes a passkey, say from a lost device, and signs the account out everywhere. Refuses to
+/// remove the last one. The user must have signed in with a passkey within 5 minutes.
+pub fn remove_passkey(who: blood_red.Principal, id: [u8], now: i64) needs { sql.Db } fails { blood_red.Error } {
+    if !who.is_fresh(.Passkey, 300, now) { fail blood_red.Error.Rejected }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let known = lock_account(tx, who.subject)?
+        let live = tx.scalar_opt<str>(sql"SELECT id FROM auth_session WHERE id = ${who.session} AND subject = ${who.subject} AND NOT revoked")? is .Some(_)
+        let gone = tx.exec(sql"DELETE FROM auth_credential WHERE id = ${std.slice.to_vec(id)} AND subject = ${who.subject}")?
+        let left = tx.scalar<i64>(sql"SELECT count(*) FROM auth_credential WHERE subject = ${who.subject}")?
+        if !known || !live || gone != 1 || left == 0 { fail blood_red.Error.Rejected }
+        let _ = tx.exec(sql"UPDATE auth_session SET revoked = true WHERE subject = ${who.subject}")?
+    }) catch {
+        blood_red.Error.Rejected => fail ended(true)
+        _ => fail ended(false)
+    }
+}
+
+/// Deletes what can no longer matter. Run it about once an hour. Spent refresh tokens stay until
+/// their session is over for good, because they're what catches a thief.
+pub fn purge(now: i64) needs { sql.Db } fails { blood_red.Error } {
+    purge_all(now) catch { _ => fail blood_red.Error.Store }
+}
+
+priv fn purge_all(now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM auth_challenge WHERE expires_at <= ${now}".exec()?
+    let _ = sql"DELETE FROM auth_recovery WHERE expires_at + ${blood_red.passkey.RECOVERY_LINK_TTL} <= ${now}".exec()?
+    let _ = sql"DELETE FROM auth_session WHERE auth_time + ${blood_red.SESSION_MAX_TTL} <= ${now}".exec()?
+    let _ = sql"DELETE FROM auth_attempt WHERE retry_at + ${ATTEMPT_MEMORY} <= ${now}".exec()?
+}

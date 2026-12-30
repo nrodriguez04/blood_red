@@ -191,3 +191,130 @@ test "a passkey made by pyca/cryptography registers and signs in" {
         assert blood_red.passkey.finish_sign_in(site()?, cred, client("webauthn.get", ch, origin), unhex("9b263fbcb589853137b33ddcafa5bcc5403464ead4da766d0f819348bf8d472c1d00000007")?, sig, NOW)? == 7
     }
 }
+
+/// Recovery state for one process. Each operation holds one lock.
+priv struct Recovery { priv codes: Vec<blood_red.Digest>, priv request: Option<blood_red.passkey.RecoveryRequest>, priv link: Option<blood_red.passkey.RecoveryLink>, priv done: u64 }
+priv fn rec_new() -> std.sync.Shared<std.sync.Mutex<Recovery>> { std.sync.Shared.new_mutex<Recovery>(Recovery { codes: [], request: .None, link: .None, done: 0 }) }
+priv fn rec_free(move r: std.sync.Shared<std.sync.Mutex<Recovery>>) { std.sync.Shared.release_mutex(move r) }
+
+priv layer MemoryRecovery: blood_red.passkey.RecoveryStore {
+    let state: std.sync.Shared<std.sync.Mutex<Recovery>> = rec_new()
+    defer rec_free(move state)
+
+    fn set_codes(_subject: str, codes: [blood_red.Digest]) {
+        std.sync.Shared.with_mutex<Recovery, ()>(state, |mut r: Recovery| -> () { r.codes = std.slice.to_vec(codes) })
+    }
+    fn open(code: blood_red.Digest, request: blood_red.passkey.RecoveryRequest) -> bool {
+        std.sync.Shared.with_mutex<Recovery, bool>(state, |mut r: Recovery| -> bool {
+            let before = r.codes.len()
+            r.codes.retain { c => c != code }
+            if r.codes.len() == before { return false }
+            r.request = .Some(request.clone())
+            r.link = .None
+            true
+        })
+    }
+    fn attach(link: blood_red.passkey.RecoveryLink, now: i64) -> bool {
+        std.sync.Shared.with_mutex<Recovery, bool>(state, |mut r: Recovery| -> bool {
+            let ok = if r.request is .Some(q) { q.subject == link.subject && q.ready_at <= now && now < q.expires_at } else { false }
+            if r.link is .Some(l) && l.expires_at > link.expires_at - blood_red.passkey.RECOVERY_LINK_GAP { ok = false }
+            if ok { r.link = .Some(link.clone()) }
+            ok
+        })
+    }
+    fn find(token: blood_red.Digest) -> Option<blood_red.passkey.RecoveryLink> {
+        std.sync.Shared.with_mutex<Recovery, Option<blood_red.passkey.RecoveryLink>>(state, |mut r: Recovery| -> Option<blood_red.passkey.RecoveryLink> {
+            if r.link is .Some(l) && l.token == token { return .Some(l.clone()) }
+            .None
+        })
+    }
+    fn complete(token: blood_red.Digest, _credential: blood_red.passkey.Credential) -> bool {
+        std.sync.Shared.with_mutex<Recovery, bool>(state, |mut r: Recovery| -> bool {
+            let ok = if r.link is .Some(l) { l.token == token } else { false }
+            if ok { r.link = .None; r.request = .None; r.codes = []; r.done += 1 }
+            ok
+        })
+    }
+    fn cancel(_subject: str) {
+        std.sync.Shared.with_mutex<Recovery, ()>(state, |mut r: Recovery| -> () { r.link = .None; r.request = .None; r.codes = [] })
+    }
+    fn cancel_by_link(cancel: blood_red.Digest) -> Option<str> {
+        std.sync.Shared.with_mutex<Recovery, Option<str>>(state, |mut r: Recovery| -> Option<str> {
+            let who: Option<str> = if r.request is .Some(q) && q.cancel == cancel { .Some(q.subject.clone()) } else { .None }
+            if who is .Some(_) { r.link = .None; r.request = .None; r.codes = [] }
+            who
+        })
+    }
+}
+
+priv fn owner(assurance: blood_red.Assurance) -> blood_red.Principal {
+    blood_red.Principal { subject: "u", session: "s", token_id: "t", auth_time: NOW, assurance, expires_at: NOW + 300 }
+}
+
+priv const DAY: i64 = 86400
+
+test "recovery needs a code, a day, a link and a new passkey, in that order" {
+    provide { MemoryChallenges, MemoryRecovery, std.sys.Random.Live } {
+        assert (try blood_red.passkey.new_recovery_codes(owner(.Password), NOW)) is .Err(.Rejected)
+        assert (try blood_red.passkey.new_recovery_codes(owner(.Passkey), NOW + 301)) is .Err(.Rejected)
+        let codes = blood_red.passkey.new_recovery_codes(owner(.Passkey), NOW)?
+        assert codes.len() == 10
+        assert codes[0].len() == 29
+        for bad in ["", "AAAA", "AAAAAAA-AAAAAA-AAAAAA-AAAAAAA", "AAAAAAA-AAAAAA-AAAAAA-AAAAAA!"] {
+            assert (try blood_red.passkey.start_recovery("u", bad, NOW)) is .Err(.Rejected)
+        }
+        // A code only fits its own account.
+        assert (try blood_red.passkey.start_recovery("v", codes[0], NOW)) is .Err(.Rejected)
+        // No recovery, no link.
+        assert (try blood_red.passkey.recovery_link("u", NOW + DAY)) is .Err(.Rejected)
+        let typed = std.text.ascii_lower_str(codes[0])
+        let n = blood_red.passkey.start_recovery("u", " ${typed} ", NOW)?
+        assert n.ready_at == NOW + DAY
+        assert !"$n".contains(n.cancel_token)
+        assert (try blood_red.passkey.start_recovery("u", codes[0], NOW)) is .Err(.Rejected)
+        // Too early, then too late.
+        assert (try blood_red.passkey.recovery_link("u", NOW + DAY - 1)) is .Err(.Rejected)
+        assert (try blood_red.passkey.recovery_link("u", NOW + 4 * DAY)) is .Err(.Rejected)
+        // The cancel link can't be used to finish.
+        assert (try blood_red.passkey.recovery_challenge(n.cancel_token, NOW + DAY)) is .Err(.Rejected)
+        let old = blood_red.passkey.recovery_link("u", NOW + DAY)?
+        // A stranger asking again can't knock the owner's link out straight away.
+        assert (try blood_red.passkey.recovery_link("u", NOW + DAY + 3599)) is .Err(.Rejected)
+        assert (try blood_red.passkey.recovery_challenge(old, NOW + DAY + 3599)) is .Ok(_)
+        let link = blood_red.passkey.recovery_link("u", NOW + DAY + 3600)?
+        assert (try blood_red.passkey.recovery_challenge(old, NOW + DAY + 3600)) is .Err(.Rejected)
+        assert (try blood_red.passkey.recovery_challenge(link, NOW + 2 * DAY + 3600)) is .Err(.Rejected)
+        let origin = "https://login.example.test"
+        let now = NOW + DAY + 3660
+        // An ordinary registration challenge doesn't fit, nor does a recovery one elsewhere.
+        let reg = blood_red.passkey.begin(.Register, .Some("u"), now)?
+        assert (try blood_red.passkey.finish_recovery(site()?, link, client("webauthn.create", reg, origin), attested(true, 0x45), now)) is .Err(.Rejected)
+        let rec = blood_red.passkey.recovery_challenge(link, now)?
+        assert (try blood_red.passkey.finish_registration(site()?, "u", client("webauthn.create", rec, origin), attested(true, 0x45), now)) is .Err(.Rejected)
+        assert (try blood_red.passkey.begin(.Recover, .Some("u"), now)) is .Err(.Config)
+        // Closing the prompt and trying again works, once.
+        let ch = blood_red.passkey.recovery_challenge(link, now)?
+        let cred = blood_red.passkey.finish_recovery(site()?, link, client("webauthn.create", ch, origin), attested(true, 0x45), now)?
+        assert cred.subject == "u"
+        assert (try blood_red.passkey.recovery_challenge(link, now)) is .Err(.Rejected)
+        assert (try blood_red.passkey.start_recovery("u", codes[1], now)) is .Err(.Rejected)
+    }
+}
+
+test "the owner can stop a recovery, and every code dies with it" {
+    provide { MemoryChallenges, MemoryRecovery, std.sys.Random.Live } {
+        let codes = blood_red.passkey.new_recovery_codes(owner(.Passkey), NOW)?
+        let n = blood_red.passkey.start_recovery("u", codes[0], NOW)?
+        assert blood_red.passkey.cancel_recovery(n.cancel_token)? == "u"
+        assert (try blood_red.passkey.cancel_recovery(n.cancel_token)) is .Err(.Rejected)
+        assert (try blood_red.passkey.recovery_link("u", NOW + DAY)) is .Err(.Rejected)
+        assert (try blood_red.passkey.start_recovery("u", codes[1], NOW)) is .Err(.Rejected)
+        // From a device: only with a passkey, and only just used.
+        let more = blood_red.passkey.new_recovery_codes(owner(.Passkey), NOW)?
+        let _ = blood_red.passkey.start_recovery("u", more[0], NOW)?
+        assert (try blood_red.passkey.stop_recovery(owner(.Password), NOW)) is .Err(.Rejected)
+        assert (try blood_red.passkey.stop_recovery(owner(.Passkey), NOW + 301)) is .Err(.Rejected)
+        blood_red.passkey.stop_recovery(owner(.Passkey), NOW)?
+        assert (try blood_red.passkey.recovery_link("u", NOW + DAY)) is .Err(.Rejected)
+    }
+}

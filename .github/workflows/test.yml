@@ -37,4 +37,5 @@ jobs:
           dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -1)" >> "$GITHUB_PATH"
       - run: blood check
       - run: blood lint
-      - run: blood test --release
+      - run: blood test --release --skip-tag db
+      - run: store/test-db.sh

@@ -1,0 +1,190 @@
+/// Account recovery for someone who has lost every passkey.
+///
+/// Recovery needs two things kept in different places, plus time:
+///
+/// 1. A recovery code the user saved earlier. Without one nothing starts, so a hijacked mailbox or
+///    a stranger with an email address can do nothing, not even send mail.
+/// 2. A day's wait, during which any of their passkeys or the "this wasn't me" link cancels it.
+/// 3. A link sent to the verified address on file, made only once the wait is over and good for a
+///    day.
+///
+/// A saved code plus an emailed one is what NIST SP 800-63B-4 section 4.2 asks for at AAL2. The wait
+/// is extra.
+///
+/// It ends in one place only: a new passkey. Finishing removes every old passkey, password, code and
+/// session, so whoever had them is out. There is no support override: a person who can be talked
+/// into skipping this is how accounts get stolen.
+namespace blood_red.passkey
+
+/// Codes made at once.
+pub const RECOVERY_CODES: u64 = 10
+/// Seconds between starting a recovery and being able to finish it.
+pub const RECOVERY_HOLD: i64 = 86400
+/// Seconds after the wait in which it must be finished.
+pub const RECOVERY_WINDOW: i64 = 3 * 86400
+/// Seconds a finish link stays good: NIST's limit for a code sent by email.
+pub const RECOVERY_LINK_TTL: i64 = 86400
+/// Seconds before a newer link may replace one. Anybody can ask for a link once a recovery is
+/// ready, so without this a stranger could keep cancelling the owner's.
+pub const RECOVERY_LINK_GAP: i64 = 3600
+
+/// A recovery in progress as stored: never the cancel token itself.
+@derive(Eq, Show)
+pub struct RecoveryRequest {
+    pub cancel: blood_red.Digest
+    pub subject: str
+    pub ready_at: i64
+    pub expires_at: i64
+}
+
+/// A finish link as stored.
+@derive(Eq, Show)
+pub struct RecoveryLink {
+    pub token: blood_red.Digest
+    pub subject: str
+    pub expires_at: i64
+}
+
+/// Where recovery state lives. Each operation must be atomic across every server.
+pub service RecoveryStore {
+    /// Replaces all of an account's recovery codes.
+    fn set_codes(subject: str, codes: [blood_red.Digest]) fails { blood_red.Error }
+    /// Spends `code` and saves `request` in place of any earlier one for that account. Answers
+    /// false, changing nothing, when the account has no such unspent code.
+    fn open(code: blood_red.Digest, request: RecoveryRequest) -> bool fails { blood_red.Error }
+    /// Attaches `link` to its account's request, in place of any earlier link. Answers false,
+    /// changing nothing, unless a request exists with `ready_at <= now < expires_at` and any
+    /// earlier link has `expires_at <= link.expires_at - RECOVERY_LINK_GAP`.
+    fn attach(link: RecoveryLink, now: i64) -> bool fails { blood_red.Error }
+    fn find(token: blood_red.Digest) -> Option<RecoveryLink> fails { blood_red.Error }
+    /// In one step: removes the request and the account's passkeys, password and codes, revokes its
+    /// sessions, and saves `credential`. Answers false, changing nothing, when the request is gone
+    /// or the credential id is taken.
+    fn complete(token: blood_red.Digest, credential: Credential) -> bool fails { blood_red.Error }
+    /// Drops an account's request and all its codes: one of them is in the wrong hands.
+    fn cancel(subject: str) fails { blood_red.Error }
+    /// The same, from the link in the notice. Returns whose it was.
+    fn cancel_by_link(cancel: blood_red.Digest) -> Option<str> fails { blood_red.Error }
+}
+
+/// Hashes a typed code. Case, spaces and dashes don't matter. The account is part of the hash, so
+/// a code only ever fits its own account.
+priv fn code_digest(subject: str, typed: str) -> blood_red.Digest fails { blood_red.Error } {
+    if typed.len() > 64 { fail blood_red.Error.Rejected }
+    let raw: [u8] = typed
+    let clean = std.bytes.Bytes.with_capacity(26)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == ' ' || c == '-' { continue }
+        let up = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        if !((up >= 'A' && up <= 'Z') || (up >= '2' && up <= '7')) { fail blood_red.Error.Rejected }
+        clean.push_byte(up)
+    }
+    if clean.len() != 26 { fail blood_red.Error.Rejected }
+    let h = std.crypto.Sha256.new()
+    h.update("blood_red/v1/recovery-code\0")
+    h.update(subject)
+    h.update("\0")
+    h.update(clean.view_of())
+    clean.zeroize()
+    blood_red.Digest { bytes: h.finish() }
+}
+
+/// Makes a fresh set of recovery codes, 128 random bits each, and cancels the old set. Show them
+/// once and ask the user to print them or keep them somewhere other than the device with the
+/// passkey. The user must have just signed in with a passkey.
+pub fn new_recovery_codes(who: blood_red.Principal, now: i64) -> Vec<str> needs { RecoveryStore, std.sys.Random } fails { blood_red.Error } {
+    if !who.is_fresh(.Passkey, 300, now) { fail blood_red.Error.Rejected }
+    let shown: Vec<str> = []
+    let kept: Vec<blood_red.Digest> = []
+    for _k in 0..RECOVERY_CODES {
+        let raw = blood_red.random_bytes(16)?
+        let text = std.enc.base32_str(raw, .StandardNoPad)
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        kept.push(code_digest(who.subject, text)?)
+        shown.push("${text[0..7]}-${text[7..13]}-${text[13..19]}-${text[19..26]}")
+    }
+    RecoveryStore.set_codes(who.subject, kept)?
+    shown
+}
+
+/// What to send once a recovery has started. Send `cancel_token`, as a "this wasn't me" link, to
+/// every contact on file, and show a warning on every signed-in device. Never show it to the person
+/// at the keyboard.
+pub struct RecoveryNotice {
+    pub subject: str
+    pub cancel_token: str
+    pub ready_at: i64
+}
+
+impl std.Show for RecoveryNotice {
+    fn show(x: Self, mut s: str) {
+        s.push("RecoveryNotice { subject: ")
+        s.push(x.subject)
+        s.push(", cancel_token: <REDACTED> }")
+    }
+}
+
+/// Starts a recovery with one saved code, which is then spent. Throttle by client address first.
+/// Answer the person the same way whether this succeeds or fails.
+pub fn start_recovery(subject: str, code: str, now: i64) -> RecoveryNotice needs { RecoveryStore, std.sys.Random } fails { blood_red.Error } {
+    if now <= 0 || now > 253_402_300_799 || subject.len() == 0 || subject.len() > 255 { fail blood_red.Error.Rejected }
+    let spent = code_digest(subject, code)?
+    let cancel_token = blood_red.new_secret()?
+    let ready_at = now + RECOVERY_HOLD
+    let opened = RecoveryStore.open(spent, RecoveryRequest {
+        cancel: blood_red.digest_of("recovery-cancel", cancel_token)?,
+        subject: subject.clone(), ready_at, expires_at: ready_at + RECOVERY_WINDOW,
+    })?
+    if !opened { fail blood_red.Error.Rejected }
+    RecoveryNotice { subject: subject.clone(), cancel_token, ready_at }
+}
+
+/// Makes the finish link once the wait is over. Send the result only to the verified address on
+/// file. Call it from a job, or when the person comes back and asks. A new link
+/// replaces the last, an hour later at the soonest.
+pub fn recovery_link(subject: str, now: i64) -> str needs { RecoveryStore, std.sys.Random } fails { blood_red.Error } {
+    if now <= 0 || now > 253_402_300_799 { fail blood_red.Error.Rejected }
+    let token = blood_red.new_secret()?
+    let link = RecoveryLink { token: blood_red.digest_of("recovery-finish", token)?, subject: subject.clone(), expires_at: now + RECOVERY_LINK_TTL }
+    if !RecoveryStore.attach(link, now)? { fail blood_red.Error.Rejected }
+    token
+}
+
+priv fn live_link(finish_token: str, now: i64) -> RecoveryLink needs { RecoveryStore } fails { blood_red.Error } {
+    let .Some(r) = RecoveryStore.find(blood_red.digest_of("recovery-finish", finish_token)?)? else { fail blood_red.Error.Rejected }
+    if now < r.expires_at - RECOVERY_LINK_TTL || now >= r.expires_at { fail blood_red.Error.Rejected }
+    r
+}
+
+/// The challenge for the new passkey. The link stays good if the person
+/// closes the passkey prompt and tries again.
+pub fn recovery_challenge(finish_token: str, now: i64) -> str needs { RecoveryStore, ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    let r = live_link(finish_token, now)?
+    new_challenge(.Recover, .Some(r.subject.clone()), now)?
+}
+
+/// Finishes a recovery with a new passkey, which replaces everything the account had. It doesn't
+/// sign the person in: send them through a normal sign-in, then have them make new codes.
+pub fn finish_recovery(site: Site, finish_token: str, client_data: [u8], auth_data: [u8], now: i64) -> Credential needs { RecoveryStore, ChallengeStore } fails { blood_red.Error } {
+    let r = live_link(finish_token, now)?
+    let record = check_client_data(site, client_data, .Recover, now)?
+    let .Some(owner) = record.subject else { fail blood_red.Error.Rejected }
+    if owner != r.subject { fail blood_red.Error.Rejected }
+    let credential = read_registration(site, r.subject, auth_data)?
+    if !RecoveryStore.complete(r.token, credential)? { fail blood_red.Error.Rejected }
+    credential
+}
+
+/// Cancels a recovery the owner didn't start. It takes a passkey used in the last 5 minutes: with
+/// less, someone holding a stolen session could stop the owner from ever getting back in.
+pub fn stop_recovery(who: blood_red.Principal, now: i64) needs { RecoveryStore } fails { blood_red.Error } {
+    if !who.is_fresh(.Passkey, 300, now) { fail blood_red.Error.Rejected }
+    RecoveryStore.cancel(who.subject)?
+}
+
+/// Cancels from the "this wasn't me" link and returns the account, so you can alert its owner. Make
+/// the page ask for a click: mail scanners open links by themselves.
+pub fn cancel_recovery(cancel_token: str) -> str needs { RecoveryStore } fails { blood_red.Error } {
+    RecoveryStore.cancel_by_link(blood_red.digest_of("recovery-cancel", cancel_token)?)? ?? fail blood_red.Error.Rejected
+}

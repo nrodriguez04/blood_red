@@ -31,7 +31,7 @@ pub enum Spent {
 }
 
 /// Where sessions live. Each operation must be atomic across every server: see docs/store.sql.
-pub shareable service SessionStore {
+pub service SessionStore {
     /// Saves a refresh token. Answers false, saving nothing, when its session is revoked.
     fn insert(record: RefreshRecord) -> bool fails { Error }
     /// Marks a token spent and says what it was. Of two calls at once, only one may see `First`.

@@ -1,0 +1,43 @@
+/// `setup` makes one account and prints its id, a refresh token, a recovery code and the session.
+/// `refresh`, `recover` and `charge` connect, wait for the given nanosecond and try once.
+/// `revoked` asks whether a session is over. Each prints `yes` or `no`.
+namespace blood_red.race
+
+priv const NOW: i64 = 1_800_000_000
+
+@derive(Copy) priv struct Missing {}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } fails { Missing } { std.sys.Env.arg(i) ?? fail Missing {} }
+priv fn env(name: str) -> str needs { std.sys.Env } fails { Missing } { std.sys.Env.var(name) ?? fail Missing {} }
+
+priv fn say(yes: bool) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(if yes { "yes\n" } else { "no\n" })? }
+
+pub fn main() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Missing, blood_red.Error, blood_red.pg.Error, sql.Error, tls.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let port = std.num.parse_u32(env("BLOOD_RED_DB_PORT")?)?
+    let db = blood_red.pg.Database { host: "localhost", port: port.to_u16(), user: "app", password: env("BLOOD_RED_DB_PASSWORD")?, database: "postgres" }
+    let config = sql.pg.PoolConfig { pg: blood_red.pg.secure_config(db)? }
+    let roots = tls.TrustStore.from_pem(std.sys.Fs.read(env("BLOOD_RED_DB_CA")?)?)?
+    let what = arg(0)?
+    provide { crypto.Unaudited, tls.Unaudited } {
+    provide { sql.pg.OpenWithRoots(config, move roots) } {
+    provide { blood_red.store.Sessions, blood_red.store.Recoveries } {
+        if what == "setup" {
+            let subject = blood_red.new_secret()?
+            let _ = sql"INSERT INTO auth_account (subject) VALUES (${subject})".exec()?
+            let s = blood_red.start_session(subject, .Passkey, NOW)?
+            let who = blood_red.Principal { subject: subject.clone(), session: s.id.clone(), token_id: "t", auth_time: NOW, assurance: .Passkey, expires_at: NOW + 300 }
+            let codes = blood_red.passkey.new_recovery_codes(who, NOW)?
+            std.sys.Stdio.write_out("${subject} ${s.refresh_token} ${codes[0]} ${s.id}\n")?
+            return
+        }
+        if what == "revoked" { say(blood_red.SessionStore.is_revoked(arg(1)?)?)?; return }
+        // Connect first, then leave together with the others.
+        let _ = sql"SELECT 1".scalar<i64>()?
+        let start = std.num.parse_u64(arg(1)?)?
+        while std.sys.Clock.wall().ns.to_u64() < start { }
+        if what == "refresh" { say((try blood_red.refresh_session(arg(2)?, NOW + 1)) is .Ok(_))? }
+        else if what == "recover" { say((try blood_red.passkey.start_recovery(arg(2)?, arg(3)?, NOW)) is .Ok(_))? }
+        else { say(blood_red.store.charge(arg(2)?, NOW)?)? }
+    }}}
+}

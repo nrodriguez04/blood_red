@@ -1,0 +1,162 @@
+/// The three stores on PostgreSQL. Provide them over any `sql.Db`.
+///
+/// Whatever a race could break is settled by a row lock or a single statement, never by reading
+/// first and writing later.
+namespace blood_red.store
+
+priv fn raw(d: blood_red.Digest) -> Vec<u8> { std.slice.to_vec(d.bytes) }
+
+/// Locks an account until the transaction ends. Every change to how it can be entered takes this
+/// lock first, so a sign-in can't slip past a recovery or a removed passkey.
+priv fn lock_account(tx: sql.Tx, subject: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"SELECT subject FROM auth_account WHERE subject = ${subject} FOR UPDATE")? is .Some(_)
+}
+
+pub layer Sessions: blood_red.SessionStore needs { sql.Db } {
+    fn insert(record: blood_red.RefreshRecord) -> bool fails { blood_red.Error } { session_insert(record) catch { _ => fail blood_red.Error.Store } }
+    fn spend(token: blood_red.Digest) -> blood_red.Spent fails { blood_red.Error } { session_spend(token)? }
+    fn revoke_session(session: str) fails { blood_red.Error } {
+        let _ = sql"UPDATE auth_session SET revoked = true WHERE id = ${session}".exec() catch { _ => fail blood_red.Error.Store }
+    }
+    fn revoke_subject(subject: str) fails { blood_red.Error } {
+        let _ = sql"UPDATE auth_session SET revoked = true WHERE subject = ${subject}".exec() catch { _ => fail blood_red.Error.Store }
+    }
+    fn is_revoked(session: str) -> bool fails { blood_red.Error } {
+        let r = sql"SELECT revoked FROM auth_session WHERE id = ${session}".scalar_opt<bool>() catch { _ => fail blood_red.Error.Store }
+        r ?? true
+    }
+}
+
+priv fn session_insert(r: blood_red.RefreshRecord) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let _ = tx.exec(sql"INSERT INTO auth_session (id, subject, auth_time) VALUES (${r.session}, ${r.subject}, ${r.auth_time}) ON CONFLICT (id) DO NOTHING")?
+        // The lock makes a revocation running at the same time finish first or wait.
+        let live = tx.scalar_opt<str>(sql"SELECT id FROM auth_session WHERE id = ${r.session} AND NOT revoked FOR UPDATE")? is .Some(_)
+        if live {
+            let passkey = r.assurance is .Passkey
+            let _ = tx.exec(sql"INSERT INTO auth_refresh (token, session, subject, auth_time, passkey, idle_expires_at) VALUES (${raw(r.token)}, ${r.session}, ${r.subject}, ${r.auth_time}, ${passkey}, ${r.idle_expires_at})")?
+        }
+        live
+    })?
+}
+
+@derive(sql.Row)
+priv struct RefreshRow {
+    pub session: str
+    pub subject: str
+    pub auth_time: i64
+    pub passkey: bool
+    pub idle_expires_at: i64
+}
+
+priv fn refresh_record(token: blood_red.Digest, r: RefreshRow) -> blood_red.RefreshRecord {
+    blood_red.RefreshRecord {
+        token, session: r.session.clone(), subject: r.subject.clone(), auth_time: r.auth_time,
+        assurance: if r.passkey { .Passkey } else { .Password }, idle_expires_at: r.idle_expires_at,
+    }
+}
+
+priv fn session_spend(token: blood_red.Digest) -> blood_red.Spent needs { sql.Db } fails { blood_red.Error } {
+    // One statement finds and spends it, so of two callers only one gets the row.
+    let first = sql"UPDATE auth_refresh SET spent = true WHERE token = ${raw(token)} AND NOT spent RETURNING session, subject, auth_time, passkey, idle_expires_at".returning_opt<RefreshRow>() catch { _ => fail blood_red.Error.Store }
+    if first is .Some(r) { return blood_red.Spent.First(refresh_record(token, r)) }
+    let again = sql"SELECT session, subject, auth_time, passkey, idle_expires_at FROM auth_refresh WHERE token = ${raw(token)}".query_opt<RefreshRow>() catch { _ => fail blood_red.Error.Store }
+    if again is .Some(r) { return blood_red.Spent.Again(refresh_record(token, r)) }
+    blood_red.Spent.Unknown
+}
+
+priv fn purpose_text(p: blood_red.passkey.Purpose) -> str { match p { .Register => "register", .SignIn => "sign_in", .Recover => "recover" } }
+
+@derive(sql.Row)
+priv struct ChallengeRow { pub purpose: str, pub subject: Option<str>, pub expires_at: i64 }
+
+pub layer Challenges: blood_red.passkey.ChallengeStore needs { sql.Db } {
+    fn put(record: blood_red.passkey.ChallengeRecord) fails { blood_red.Error } {
+        let _ = sql"INSERT INTO auth_challenge (challenge, purpose, subject, expires_at) VALUES (${raw(record.challenge)}, ${purpose_text(record.purpose)}, ${record.subject}, ${record.expires_at})".exec() catch { _ => fail blood_red.Error.Store }
+    }
+    fn take(challenge: blood_red.Digest) -> Option<blood_red.passkey.ChallengeRecord> fails { blood_red.Error } { challenge_take(challenge)? }
+}
+
+priv fn challenge_take(challenge: blood_red.Digest) -> Option<blood_red.passkey.ChallengeRecord> needs { sql.Db } fails { blood_red.Error } {
+    let row = sql"DELETE FROM auth_challenge WHERE challenge = ${raw(challenge)} RETURNING purpose, subject, expires_at".returning_opt<ChallengeRow>() catch { _ => fail blood_red.Error.Store }
+    let .Some(r) = row else { return .None }
+    let purpose: blood_red.passkey.Purpose = if r.purpose == "register" { .Register } else if r.purpose == "sign_in" { .SignIn } else if r.purpose == "recover" { .Recover } else { fail blood_red.Error.Store }
+    .Some(blood_red.passkey.ChallengeRecord { challenge, purpose, subject: r.subject.clone(), expires_at: r.expires_at })
+}
+
+@derive(sql.Row)
+priv struct LinkRow { pub subject: str, pub link_expires_at: i64 }
+
+pub layer Recoveries: blood_red.passkey.RecoveryStore needs { sql.Db } {
+    fn set_codes(subject: str, codes: [blood_red.Digest]) fails { blood_red.Error } { codes_set(subject, codes) catch { _ => fail blood_red.Error.Store } }
+    fn open(code: blood_red.Digest, request: blood_red.passkey.RecoveryRequest) -> bool fails { blood_red.Error } { recovery_open(code, request) catch { _ => fail blood_red.Error.Store } }
+    fn attach(link: blood_red.passkey.RecoveryLink, now: i64) -> bool fails { blood_red.Error } {
+        let n = sql"UPDATE auth_recovery SET link = ${raw(link.token)}, link_expires_at = ${link.expires_at} WHERE subject = ${link.subject} AND ready_at <= ${now} AND expires_at > ${now} AND (link_expires_at IS NULL OR link_expires_at <= ${link.expires_at - blood_red.passkey.RECOVERY_LINK_GAP})".exec() catch { _ => fail blood_red.Error.Store }
+        n == 1
+    }
+    fn find(token: blood_red.Digest) -> Option<blood_red.passkey.RecoveryLink> fails { blood_red.Error } { recovery_find(token)? }
+    fn complete(token: blood_red.Digest, credential: blood_red.passkey.Credential) -> bool fails { blood_red.Error } {
+        recovery_complete(token, credential) catch {
+            sql.Error.UniqueViolation => false
+            _ => fail blood_red.Error.Store
+        }
+    }
+    fn cancel(subject: str) fails { blood_red.Error } { recovery_cancel(subject) catch { _ => fail blood_red.Error.Store } }
+    fn cancel_by_link(cancel: blood_red.Digest) -> Option<str> fails { blood_red.Error } { recovery_cancel_link(cancel) catch { _ => fail blood_red.Error.Store } }
+}
+
+priv fn codes_set(subject: str, codes: [blood_red.Digest]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = lock_account(tx, subject)?
+        let _ = tx.exec(sql"DELETE FROM auth_recovery_code WHERE subject = ${subject}")?
+        for c in codes { let _ = tx.exec(sql"INSERT INTO auth_recovery_code (subject, code) VALUES (${subject}, ${raw(c)})")? }
+    })?
+}
+
+priv fn recovery_open(code: blood_red.Digest, r: blood_red.passkey.RecoveryRequest) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if !lock_account(tx, r.subject)? { return false }
+        if tx.exec(sql"DELETE FROM auth_recovery_code WHERE subject = ${r.subject} AND code = ${raw(code)}")? != 1 { return false }
+        let _ = tx.exec(sql"DELETE FROM auth_recovery WHERE subject = ${r.subject}")?
+        let _ = tx.exec(sql"INSERT INTO auth_recovery (subject, cancel, ready_at, expires_at) VALUES (${r.subject}, ${raw(r.cancel)}, ${r.ready_at}, ${r.expires_at})")?
+        true
+    })?
+}
+
+priv fn recovery_find(token: blood_red.Digest) -> Option<blood_red.passkey.RecoveryLink> needs { sql.Db } fails { blood_red.Error } {
+    let row = sql"SELECT subject, link_expires_at FROM auth_recovery WHERE link = ${raw(token)}".query_opt<LinkRow>() catch { _ => fail blood_red.Error.Store }
+    let .Some(r) = row else { return .None }
+    .Some(blood_red.passkey.RecoveryLink { token, subject: r.subject.clone(), expires_at: r.link_expires_at })
+}
+
+priv fn recovery_complete(token: blood_red.Digest, c: blood_red.passkey.Credential) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if !lock_account(tx, c.subject)? { return false }
+        if tx.exec(sql"DELETE FROM auth_recovery WHERE link = ${raw(token)} AND subject = ${c.subject}")? != 1 { return false }
+        let _ = tx.exec(sql"DELETE FROM auth_credential WHERE subject = ${c.subject}")?
+        let _ = tx.exec(sql"DELETE FROM auth_recovery_code WHERE subject = ${c.subject}")?
+        let _ = tx.exec(sql"UPDATE auth_account SET password = NULL WHERE subject = ${c.subject}")?
+        let _ = tx.exec(sql"UPDATE auth_session SET revoked = true WHERE subject = ${c.subject}")?
+        credential_insert(tx, c)?
+        true
+    })?
+}
+
+priv fn recovery_cancel(subject: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = lock_account(tx, subject)?
+        let _ = tx.exec(sql"DELETE FROM auth_recovery WHERE subject = ${subject}")?
+        let _ = tx.exec(sql"DELETE FROM auth_recovery_code WHERE subject = ${subject}")?
+    })?
+}
+
+priv fn recovery_cancel_link(cancel: blood_red.Digest) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(subject) = sql"SELECT subject FROM auth_recovery WHERE cancel = ${raw(cancel)}".scalar_opt<str>()? else { return .None }
+    recovery_cancel(subject)?
+    .Some(subject)
+}
+
+priv fn credential_insert(tx: sql.Tx, c: blood_red.passkey.Credential) needs { sql.Db } fails { sql.Error } {
+    let key: Vec<u8> = match c.key { .Es256(p) => std.slice.to_vec(p), .Ed25519(k) => std.slice.to_vec(k) }
+    let _ = tx.exec(sql"INSERT INTO auth_credential (id, subject, public_key, sign_count) VALUES (${c.id}, ${c.subject}, ${key}, ${c.sign_count.to_i64()})")?
+}
