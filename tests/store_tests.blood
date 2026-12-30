@@ -1,5 +1,5 @@
-/// End-to-end tests on a real PostgreSQL over verified TLS. Run them with store/test-db.sh.
-namespace blood_red.store
+/// End-to-end tests on a real PostgreSQL over verified TLS. Run them with tests/test-db.sh.
+namespace blood_red.tests.store
 
 priv const NOW: i64 = 1_800_000_000
 priv const DAY: i64 = 86400
@@ -47,7 +47,7 @@ priv fn Key.create(k: Key) -> Vec<u8> {
     out
 }
 
-priv fn enter(k: Key, now: i64) -> blood_red.Session needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+priv fn enter(k: Key, now: i64) -> blood_red.Session needs { sql.Db, blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     let cd = client("webauthn.get", blood_red.passkey.begin(.SignIn, .None, now)?)
     let data = auth_data(0x05)
     let msg = data.clone()
@@ -55,7 +55,7 @@ priv fn enter(k: Key, now: i64) -> blood_red.Session needs { sql.Db, blood_red.p
     blood_red.store.sign_in(site()?, k.id, cd, data, std.crypto.ed25519_sign_bytes(k.seed, msg), now)?
 }
 
-priv fn join(k: Key, now: i64) -> str needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+priv fn join(k: Key, now: i64) -> str needs { sql.Db, blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     let subject = blood_red.new_secret()?
     let ch = blood_red.passkey.begin(.Register, .Some(subject.clone()), now)?
     blood_red.store.sign_up(site()?, subject, client("webauthn.create", ch), k.create(), now)?
@@ -66,14 +66,14 @@ priv fn who(s: blood_red.Session, now: i64) -> blood_red.Principal {
     blood_red.Principal { subject: s.subject.clone(), session: s.id.clone(), token_id: "t", auth_time: s.auth_time, assurance: s.assurance, expires_at: now + 300 }
 }
 
-priv fn attach(k: Key, p: blood_red.Principal, now: i64) needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+priv fn attach(k: Key, p: blood_red.Principal, now: i64) needs { sql.Db, blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     let ch = blood_red.passkey.begin(.Register, .Some(p.subject.clone()), now)?
     blood_red.store.add_passkey(site()?, p, client("webauthn.create", ch), k.create(), now)?
 }
 
 @tag("db")
 test "passkey sign-up, sign-in, refresh and theft detection" {
-    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live, std.sys.Host } {
     provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
     provide { blood_red.store.Sessions, blood_red.store.Challenges } {
         let k = new_key()?
@@ -96,7 +96,7 @@ test "passkey sign-up, sign-in, refresh and theft detection" {
 
 @tag("db")
 test "a password works until the first passkey, then it's gone" {
-    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live, std.sys.Host } {
     provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
     provide { blood_red.store.Sessions, blood_red.store.Challenges } {
         let pw = blood_red.Passwords.new([7u8; 32])?
@@ -123,7 +123,7 @@ test "a password works until the first passkey, then it's gone" {
 
 @tag("db")
 test "guesses are throttled per account and per address" {
-    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live, std.sys.Host } {
     provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
     provide { blood_red.store.Sessions } {
         let pw = blood_red.Passwords.new([7u8; 32])?
@@ -147,7 +147,7 @@ test "guesses are throttled per account and per address" {
 
 @tag("db")
 test "recovery replaces every way in and signs everyone out" {
-    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live, std.sys.Host } {
     provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
     provide { blood_red.store.Sessions, blood_red.store.Challenges, blood_red.store.Recoveries } {
         let lost = new_key()?
@@ -191,7 +191,7 @@ test "recovery replaces every way in and signs everyone out" {
 
 @tag("db")
 test "a lost passkey can be removed but the last one can't" {
-    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live, std.sys.Host } {
     provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
     provide { blood_red.store.Sessions, blood_red.store.Challenges } {
         let a = new_key()?
@@ -217,25 +217,41 @@ test "a lost passkey can be removed but the last one can't" {
     }}}
 }
 
+/// Stands in for another server that changes a passkey in the middle of a sign-in: after the passkey
+/// has been read, before the session starts.
+priv layer Meddler(id: Vec<u8>, remove: bool): blood_red.passkey.ChallengeStore needs { sql.Db } {
+    fn put(record: blood_red.passkey.ChallengeRecord) fails { blood_red.Error } {
+        provide { blood_red.store.Challenges } { blood_red.passkey.ChallengeStore.put(record)? }
+    }
+    fn take(challenge: blood_red.Digest) -> Option<blood_red.passkey.ChallengeRecord> fails { blood_red.Error } {
+        meddle(id, remove) catch { _ => fail blood_red.Error.Store }
+        provide { blood_red.store.Challenges } { blood_red.passkey.ChallengeStore.take(challenge)? }
+    }
+}
+
+priv fn meddle(id: [u8], remove: bool) needs { sql.Db } fails { sql.Error } {
+    let key = std.slice.to_vec(id)
+    let _ = if remove { sql"DELETE FROM auth_credential WHERE id = ${key}".exec()? } else { sql"UPDATE auth_credential SET sign_count = 5 WHERE id = ${key}".exec()? }
+}
+
 @tag("db")
 test "a sign-in checked before the passkey was removed or used can't finish after" {
-    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live, std.sys.Host } {
     provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
-    provide { blood_red.store.Sessions, blood_red.store.Challenges } {
-        let a = new_key()?
-        let _ = join(a, NOW)?
-        let c = blood_red.store.find_passkey(a.id)? ?? fail NotFound {}
-        // Two sign-ins with the same rising count: only the first may finish.
-        assert sign_in_tx(c, 5, NOW)?.subject == c.subject
-        assert (try sign_in_tx(c, 5, NOW)) is .Err(.Rejected)
-        let _ = sql"DELETE FROM auth_credential WHERE id = ${a.id}".exec()?
-        assert (try sign_in_tx(c, 6, NOW)) is .Err(.Rejected)
-    }}}
+        for remove in [true, false] {
+            let a = new_key()?
+            provide { blood_red.store.Challenges } {
+                let _ = join(a, NOW)?
+                let _ = enter(a, NOW)?
+            }
+            provide { Meddler(a.id.clone(), remove) } { assert (try enter(a, NOW)) is .Err(.Rejected) }
+        }
+    }}
 }
 
 @tag("db")
 test "one person's recovery link doesn't fit another's challenge" {
-    provide { crypto.Unaudited, tls.Unaudited, std.sys.Host } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live, std.sys.Host } {
     provide { sql.pg.OpenWithRoots(db_config()?, db_roots()?) } {
     provide { blood_red.store.Sessions, blood_red.store.Challenges, blood_red.store.Recoveries } {
         let links: Vec<str> = []

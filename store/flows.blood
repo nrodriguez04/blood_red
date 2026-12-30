@@ -28,7 +28,7 @@ pub fn find_passkey(id: [u8]) -> Option<blood_red.passkey.Credential> needs { sq
 /// Creates an account whose only way in is a passkey. Pick `subject` yourself, as a random id: it's
 /// permanent and must never be an email address. Start with `begin(.Register, .Some(subject), now)`.
 pub fn sign_up(site: blood_red.passkey.Site, subject: str, client_data: [u8], auth_data: [u8], now: i64)
-    needs { sql.Db, blood_red.passkey.ChallengeStore } fails { blood_red.Error } {
+    needs { sql.Db, blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives } fails { blood_red.Error } {
     let c = blood_red.passkey.finish_registration(site, subject, client_data, auth_data, now)?
     sign_up_tx(c) catch { e => fail db_error(e) }
 }
@@ -49,7 +49,7 @@ pub fn sign_up_with_password(passwords: blood_red.Passwords, subject: str, passw
 
 /// Signs in with a passkey and starts a session.
 pub fn sign_in(site: blood_red.passkey.Site, id: [u8], client_data: [u8], auth_data: [u8], signature: [u8], now: i64) -> blood_red.Session
-    needs { sql.Db, blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+    needs { sql.Db, blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     let .Some(c) = find_passkey(id)? else { fail blood_red.Error.Rejected }
     let count = blood_red.passkey.finish_sign_in(site, c, client_data, auth_data, signature, now)?
     sign_in_tx(c, count, now)?
@@ -58,7 +58,7 @@ pub fn sign_in(site: blood_red.passkey.Site, id: [u8], client_data: [u8], auth_d
 /// How every transaction below ends when it doesn't succeed.
 priv fn ended(rejected: bool) -> blood_red.Error { if rejected { .Rejected } else { .Store } }
 
-priv fn sign_in_tx(c: blood_red.passkey.Credential, count: u32, now: i64) -> blood_red.Session needs { sql.Db, std.sys.Random } fails { blood_red.Error } {
+priv fn sign_in_tx(c: blood_red.passkey.Credential, count: u32, now: i64) -> blood_red.Session needs { sql.Db, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> blood_red.Session {
         let known = lock_account(tx, c.subject)?
         // Look again under the lock: the passkey may have been removed or used meanwhile.
@@ -77,7 +77,7 @@ priv fn sign_in_tx(c: blood_red.passkey.Credential, count: u32, now: i64) -> blo
 /// looked at, so guesses sent all at once can't share one check. An account with a passkey has no
 /// password and always refuses.
 pub fn sign_in_with_password(passwords: blood_red.Passwords, subject: str, password: str, client: str, now: i64) -> blood_red.Session
-    needs { sql.Db, crypto.Crypto, std.sys.Random } fails { blood_red.Error } {
+    needs { sql.Db, crypto.Crypto, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     if subject.len() == 0 || subject.len() > 255 || client.len() > 255 { fail blood_red.Error.Rejected }
     if !charge("client ${client}", now)? || !charge("account ${subject}", now)? { fail blood_red.Error.Rejected }
     let stored = sql"SELECT password FROM auth_account WHERE subject = ${subject} AND password IS NOT NULL".scalar_opt<str>() catch { _ => fail blood_red.Error.Store }
@@ -124,7 +124,7 @@ pub fn charge(key: str, now: i64) -> bool needs { sql.Db } fails { blood_red.Err
 /// within 5 minutes, with a passkey if they have one. Start with `begin(.Register, ...)`, and tell
 /// the user afterwards.
 pub fn add_passkey(site: blood_red.passkey.Site, who: blood_red.Principal, client_data: [u8], auth_data: [u8], now: i64)
-    needs { sql.Db, blood_red.passkey.ChallengeStore } fails { blood_red.Error } {
+    needs { sql.Db, blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives } fails { blood_red.Error } {
     if !who.is_fresh(.Password, 300, now) { fail blood_red.Error.Rejected }
     let c = blood_red.passkey.finish_registration(site, who.subject, client_data, auth_data, now)?
     let strong = who.assurance is .Passkey

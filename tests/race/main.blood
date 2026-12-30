@@ -19,7 +19,7 @@ pub fn main() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std
     let config = sql.pg.PoolConfig { pg: blood_red.pg.secure_config(db)? }
     let roots = tls.TrustStore.from_pem(std.sys.Fs.read(env("BLOOD_RED_DB_CA")?)?)?
     let what = arg(0)?
-    provide { crypto.Unaudited, tls.Unaudited } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live } {
     provide { sql.pg.OpenWithRoots(config, move roots) } {
     provide { blood_red.store.Sessions, blood_red.store.Recoveries } {
         if what == "setup" {

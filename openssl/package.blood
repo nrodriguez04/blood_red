@@ -1,0 +1,35 @@
+/// All of blood_red's cryptography, done by OpenSSL 3 (`libcrypto`) and the reference Argon2
+/// library (`libargon2`). Linux only.
+///
+/// `shim.c` runs as native code with the whole process's privileges, so a dependent must say
+/// `allow_ffi: true`. Nothing here falls back to Blood's own cryptography.
+Package {
+    name: "blood_red.openssl"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "blood_red.primitives", caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_red_sha256",
+            "blood_red_hmac_sha256",
+            "blood_red_pbkdf2_sha256",
+            "blood_red_argon2id",
+            "blood_red_ed25519_public",
+            "blood_red_ed25519_sign",
+            "blood_red_ed25519_verify",
+            "blood_red_p256_valid",
+            "blood_red_es256_verify",
+        ]
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-D_FORTIFY_SOURCE=2"]
+            libs: ["crypto", "argon2"]
+        }
+    }
+}

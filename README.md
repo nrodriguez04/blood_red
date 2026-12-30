@@ -11,6 +11,8 @@ and access tokens, with the unsafe options left out.
 | `blood_red.passkey` (`passkey/`) | WebAuthn registration and sign-in, ES256 and Ed25519; account recovery |
 | `blood_red.store` (`store/`) | All of it on PostgreSQL: atomic stores and whole sign-up, sign-in and passkey flows |
 | `blood_red.pg` (`pg/`) | PostgreSQL connections that can't fall back to plaintext |
+| `blood_red.openssl` (`openssl/`) | The cryptography: OpenSSL 3 and libargon2 behind one small C file. Linux only |
+| `blood_red.primitives` (`primitives/`) | The interface between them |
 
 ## Use it
 
@@ -22,6 +24,18 @@ v.add_key("2027-01", public_key)?
 let who = v.verify(token, now)?
 if !who.is_fresh(.Passkey, 300, now) { return ask_to_sign_in_again() }
 ```
+
+Provide the cryptography once, at your program's root. Its `Dep` needs `allow_ffi: true`, and so does
+`tls.openssl`, Blood's OpenSSL backend for the database connection:
+
+```blood
+provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, tls.openssl.Sys, tls.openssl.Live } {
+    // everything below goes in here
+}
+```
+
+Don't provide `crypto.Unaudited` or `tls.Unaudited`. They are Blood's own cryptography, and the
+compiler will accept them in place of `Live`.
 
 Run the whole thing on PostgreSQL. Load `store/schema.sql`, then provide the stores over any `sql.Db`:
 
@@ -35,9 +49,6 @@ provide { sql.pg.Open(sql.pg.PoolConfig { pg: blood_red.pg.secure_config(db)? })
     }
 }
 ```
-
-`crypto.Crypto` and `tls.Tls` need backends. Blood's own are called `crypto.Unaudited` and
-`tls.Unaudited`; the names are accurate.
 
 ## Recover an account
 
@@ -67,11 +78,12 @@ The patches aren't submitted or applied to the version this repository depends o
 
 ## Develop
 
-Needs Blood 0.0.27 and `clang`.
+Needs Linux, Blood 0.0.27, `clang`, OpenSSL 3 and libargon2 (`libssl-dev` and `libargon2-dev` on
+Debian and Ubuntu).
 
 ```sh
 blood check
 blood lint
 blood test --release --skip-tag db
-store/test-db.sh   # needs PostgreSQL 14 or later and openssl
+tests/test-db.sh   # needs PostgreSQL 14 or later and openssl
 ```

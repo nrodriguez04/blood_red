@@ -30,7 +30,7 @@ pub enum Spent {
     Again(RefreshRecord),
 }
 
-/// Where sessions live. Each operation must be atomic across every server: see docs/store.sql.
+/// Where sessions live. Each operation must be atomic across every server: see store/schema.sql.
 pub service SessionStore {
     /// Saves a refresh token. Answers false, saving nothing, when its session is revoked.
     fn insert(record: RefreshRecord) -> bool fails { Error }
@@ -64,12 +64,12 @@ impl std.Show for Session {
 
 /// Starts a session once the user has proved who they are. Always starts a new one: never carry an
 /// id over from before sign-in.
-pub fn start_session(subject: str, assurance: Assurance, now: i64) -> Session needs { SessionStore, std.sys.Random } fails { Error } {
+pub fn start_session(subject: str, assurance: Assurance, now: i64) -> Session needs { SessionStore, blood_red.primitives.Primitives, std.sys.Random } fails { Error } {
     if !ident_ok(subject) || now <= 0 || now > 253_402_300_799 { fail Error.Config }
     session_issue(new_secret()?, subject, now, assurance, now)?
 }
 
-priv fn session_issue(id: str, subject: str, auth_time: i64, assurance: Assurance, now: i64) -> Session needs { SessionStore, std.sys.Random } fails { Error } {
+priv fn session_issue(id: str, subject: str, auth_time: i64, assurance: Assurance, now: i64) -> Session needs { SessionStore, blood_red.primitives.Primitives, std.sys.Random } fails { Error } {
     let token = new_secret()?
     let hard_stop = auth_time + SESSION_MAX_TTL
     let idle = now + SESSION_IDLE_TTL
@@ -85,7 +85,7 @@ priv fn session_issue(id: str, subject: str, auth_time: i64, assurance: Assuranc
 /// Swaps a refresh token for a new one. A token that was already spent revokes its session and
 /// fails `Error.Reused`. A client that retries after losing a reply lands there too and must sign
 /// in again; that is the price of catching theft.
-pub fn refresh_session(token: str, now: i64) -> Session needs { SessionStore, std.sys.Random } fails { Error } {
+pub fn refresh_session(token: str, now: i64) -> Session needs { SessionStore, blood_red.primitives.Primitives, std.sys.Random } fails { Error } {
     if now <= 0 || now > 253_402_300_799 { fail Error.Rejected }
     match SessionStore.spend(digest_of("refresh", token)?)? {
         .Unknown => fail Error.Rejected

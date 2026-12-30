@@ -1,0 +1,6 @@
+/// The hashing and signature checks passkeys and stored credentials rest on, as a service, so this
+/// library contains no cryptography of its own. `blood_red.openssl` answers it.
+Package {
+    name: "blood_red.primitives"
+    caps: []
+}

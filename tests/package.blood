@@ -1,0 +1,20 @@
+/// Tests for every package. They live apart so that only this package, and never the library ones,
+/// has to allow native code. Those tagged `db` need tests/test-db.sh.
+Package {
+    name: "blood_red.tests"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "blood_red", caps: [.Random] }
+        Dep { name: "blood_red.openssl", caps: [], allow_ffi: true }
+        Dep { name: "blood_red.passkey", caps: [.Random] }
+        Dep { name: "blood_red.pg", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "blood_red.primitives", caps: [] }
+        Dep { name: "blood_red.store", caps: [.Clock, .Random] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "jwt", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.openssl", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}

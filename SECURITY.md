@@ -1,7 +1,7 @@
 # Security
 
-**Experimental and unaudited. Don't protect real accounts with it yet.** Blood is pre-alpha, its
-own cryptography and TLS are unaudited, and its ownership checker has known gaps. No library can
+**Experimental and unaudited. Don't protect real accounts with it yet.** Blood is pre-alpha and
+its ownership checker has known gaps. No library can
 be unhackable; this one tries to make each attack fail at more than one place.
 
 ## What stops what
@@ -26,7 +26,32 @@ be unhackable; this one tries to make each attack fail at more than one place.
 | Stolen session table | Only SHA-256 digests of 256-bit random tokens are stored |
 | Database connection downgrade | TLS mode isn't a setting: the server certificate and name are always checked |
 
+## Whose cryptography this is
+
+| Job | Done by |
+| --- | --- |
+| Passkey signatures (P-256, Ed25519), token signing, SHA-256, HMAC, PBKDF2 | OpenSSL 3 |
+| Password hashing (Argon2id) | libargon2, the reference implementation. OpenSSL has it only from 3.2 |
+| TLS to PostgreSQL, certificates included | OpenSSL 3, through Blood's `tls.openssl` |
+| Random numbers | The operating system |
+| Constant-time comparison, wiping memory | Blood |
+| One SHA-256 inside the PostgreSQL login, after TLS has verified the server | Blood |
+
+OpenSSL and libargon2 are widely used and reviewed. The code joining them to Blood isn't:
+`openssl/shim.c` here, and `tls_shim.c` in Blood. C runs with the whole process's privileges, and
+Blood can't contain a mistake in it.
+
+`shim.c` passed 928 Wycheproof vectors with none wrong, and ran clean under the address, undefined
+behaviour and thread sanitizers with random input on eight threads. It refuses small-order and
+non-canonical Ed25519 keys, which OpenSSL alone accepts. It accepts mixed-order keys, as OpenSSL does
+and Blood's own code doesn't. Only the key's owner can make one, and it lets nobody else sign in.
+
 ## What you must do
+
+- **Backends:** provide `blood_red.openssl.Live` and `tls.openssl.Live`, never `crypto.Unaudited` or
+  `tls.Unaudited`. The compiler can't tell you if you mix them up.
+- **Updates:** OpenSSL and libargon2 come from your operating system. Install its security updates and
+  restart afterwards.
 
 - **Keys:** keep the signing seed and the pepper in a KMS or secret manager, never in the
   repository or the database. Rotate the signing key with `add_key` and `remove_key`.
@@ -70,10 +95,10 @@ be unhackable; this one tries to make each attack fail at more than one place.
 
 ## For an auditor
 
-Start with `passkey/passkey.blood`, `passkey/recovery.blood` and `store/layers.blood`, then
-`core/token.blood` and `core/session.blood`. Everything rests on `std.crypto`, `pkg/jwt`, `pkg/tls`
-(P-256 verification) and `pkg/sql.pg` at Blood 0.0.27, and on the compiler. None of those has been
-independently audited, so an audit of this repository alone can't vouch for the whole.
+Start with `openssl/shim.c`, `passkey/passkey.blood`, `passkey/recovery.blood` and
+`store/layers.blood`, then `core/token.blood` and `core/session.blood`. Everything rests on
+`pkg/jwt`, `pkg/tls/openssl`, `pkg/pg` and `pkg/sql` at Blood 0.0.27, and on the compiler. None of
+those has been independently audited, so an audit of this repository alone can't vouch for the whole.
 
 The author of this code, an AI model, also reviewed it. That isn't an independent audit.
 

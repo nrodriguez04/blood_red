@@ -79,5 +79,17 @@ Lock {
       deps: ["tls"]
       caps: [.Fs, .Net]
     }
+    LockedDep {
+      name: "tls.openssl"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:9a4f4f35a898380434d2d1ed166553e8616cb690604f056a17349a45d6f8314c"
+      path: "pkg/tls/openssl"
+      deps: ["tls"]
+      caps: [.Fs, .Random]
+      allow_ffi: true
+    }
   ]
 }

@@ -1,5 +1,5 @@
 /// Tests for tokens, passwords, sessions and throttling, attacks first.
-namespace blood_red.tests
+namespace blood_red.tests.core
 
 priv const NOW: i64 = 1_800_000_000
 
@@ -30,7 +30,7 @@ priv fn payload(aud: str, iat: i64, exp: i64) -> str {
 }
 
 test "a token round-trips and expires on time" {
-    provide { crypto.Unaudited, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, std.sys.Random.Live } {
         let i = blood_red.Issuer.new("https://auth.example.test", "k1", seed(1))?
         let v = verifier(1)?
         let t = i.issue(grant(), NOW)?
@@ -46,7 +46,7 @@ test "a token round-trips and expires on time" {
 }
 
 test "finding 1: issuer and audience are mandatory and must match" {
-    provide { crypto.Unaudited, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, std.sys.Random.Live } {
         assert (try blood_red.Verifier.new("", "api.example.test")) is .Err(.Config)
         assert (try blood_red.Verifier.new("https://auth.example.test", "")) is .Err(.Config)
         let v = verifier(1)?
@@ -61,7 +61,7 @@ test "finding 1: issuer and audience are mandatory and must match" {
 }
 
 test "wrong type, long life, bad key and tampering are refused" {
-    provide { crypto.Unaudited, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, std.sys.Random.Live } {
         let v = verifier(1)?
         let aud = "\"aud\":\"api.example.test\","
         assert refused(v, forge("JWT", payload(aud, NOW, NOW + 60))?, NOW)
@@ -82,7 +82,7 @@ test "wrong type, long life, bad key and tampering are refused" {
 }
 
 test "an HMAC key can't be trusted, so algorithms can't be confused" {
-    provide { crypto.Unaudited } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks } {
         let v = verifier(1)?
         assert (try v.add_key("k2", jwt.VerifyingKey.hs256(seed(9))?)) is .Err(.Config)
         let public = seed(1)
@@ -93,7 +93,7 @@ test "an HMAC key can't be trusted, so algorithms can't be confused" {
 }
 
 test "weak settings are refused" {
-    provide { crypto.Unaudited, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, std.sys.Random.Live } {
         assert (try blood_red.Issuer.new("i", "k", seed(0))) is .Err(.Config)
         assert (try blood_red.Verifier.new("i", "a", 61)) is .Err(.Config)
         let i = blood_red.Issuer.new("i", "k", seed(1))?
@@ -104,7 +104,7 @@ test "weak settings are refused" {
 }
 
 test "passwords verify, salts differ, and the pepper matters" {
-    provide { crypto.Unaudited, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, std.sys.Random.Live } {
         let p = blood_red.Passwords.new(seed(7))?
         defer p.wipe()
         let other = blood_red.Passwords.new(seed(8))?
@@ -173,7 +173,7 @@ priv layer MemoryStore: blood_red.SessionStore {
 }
 
 test "a reused refresh token kills the whole session, thief included" {
-    provide { MemoryStore, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryStore, std.sys.Random.Live } {
         let s1 = blood_red.start_session("u", .Passkey, NOW)?
         let s2 = blood_red.refresh_session(s1.refresh_token, NOW + 10)?
         assert s2.id == s1.id
@@ -187,7 +187,7 @@ test "a reused refresh token kills the whole session, thief included" {
 }
 
 test "sessions end when idle, at the hard limit, and on revocation" {
-    provide { MemoryStore, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryStore, std.sys.Random.Live } {
         let idle = blood_red.start_session("u", .Password, NOW)?
         assert (try blood_red.refresh_session(idle.refresh_token, NOW + blood_red.SESSION_IDLE_TTL)) is .Err(.Rejected)
         let s = blood_red.start_session("u", .Password, NOW)?
@@ -206,7 +206,7 @@ test "sessions end when idle, at the hard limit, and on revocation" {
 }
 
 test "secrets never show up in output" {
-    provide { MemoryStore, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryStore, std.sys.Random.Live } {
         let s = blood_red.start_session("u", .Password, NOW)?
         assert !"$s".contains(s.refresh_token)
         assert "${blood_red.digest_of("refresh", s.refresh_token)?}" == "Digest(<REDACTED>)"
@@ -229,7 +229,7 @@ test "guessing slows down but never locks for good" {
 }
 
 test "values made by argon2-cffi and pyca/cryptography are accepted" {
-    provide { crypto.Unaudited } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks } {
         let p = blood_red.Passwords.new(seed(7))?
         defer p.wipe()
         assert p.verify("correct horse battery", .Some("$$blood_red$$v=1$$argon2id,m=65536,t=3,p=4$$AAECAwQFBgcICQoLDA0ODw$$Hugm5qHwqbrM_Alq2--L5s7ucS0sCMCqOpRTrAIxIRs"))?

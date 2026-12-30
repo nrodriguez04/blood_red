@@ -69,31 +69,28 @@ pub service RecoveryStore {
 
 /// Hashes a typed code. Case, spaces and dashes don't matter. The account is part of the hash, so
 /// a code only ever fits its own account.
-priv fn code_digest(subject: str, typed: str) -> blood_red.Digest fails { blood_red.Error } {
+priv fn code_digest(subject: str, typed: str) -> blood_red.Digest needs { blood_red.primitives.Primitives } fails { blood_red.Error } {
     if typed.len() > 64 { fail blood_red.Error.Rejected }
     let raw: [u8] = typed
-    let clean = std.bytes.Bytes.with_capacity(26)
+    let whole = std.bytes.Bytes.with_capacity(64 + subject.len())
+    defer whole.zeroize()
+    whole.push_bytes("blood_red/v1/recovery-code\0${subject}\0")
+    let prefix = whole.len()
     for i in 0..raw.len() {
         let c = raw[i]
         if c == ' ' || c == '-' { continue }
         let up = if c >= 'a' && c <= 'z' { c - 32 } else { c }
         if !((up >= 'A' && up <= 'Z') || (up >= '2' && up <= '7')) { fail blood_red.Error.Rejected }
-        clean.push_byte(up)
+        whole.push_byte(up)
     }
-    if clean.len() != 26 { fail blood_red.Error.Rejected }
-    let h = std.crypto.Sha256.new()
-    h.update("blood_red/v1/recovery-code\0")
-    h.update(subject)
-    h.update("\0")
-    h.update(clean.view_of())
-    clean.zeroize()
-    blood_red.Digest { bytes: h.finish() }
+    if whole.len() != prefix + 26 { fail blood_red.Error.Rejected }
+    blood_red.digest_bytes(whole.view_of())?
 }
 
 /// Makes a fresh set of recovery codes, 128 random bits each, and cancels the old set. Show them
 /// once and ask the user to print them or keep them somewhere other than the device with the
 /// passkey. The user must have just signed in with a passkey.
-pub fn new_recovery_codes(who: blood_red.Principal, now: i64) -> Vec<str> needs { RecoveryStore, std.sys.Random } fails { blood_red.Error } {
+pub fn new_recovery_codes(who: blood_red.Principal, now: i64) -> Vec<str> needs { RecoveryStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     if !who.is_fresh(.Passkey, 300, now) { fail blood_red.Error.Rejected }
     let shown: Vec<str> = []
     let kept: Vec<blood_red.Digest> = []
@@ -127,7 +124,7 @@ impl std.Show for RecoveryNotice {
 
 /// Starts a recovery with one saved code, which is then spent. Throttle by client address first.
 /// Answer the person the same way whether this succeeds or fails.
-pub fn start_recovery(subject: str, code: str, now: i64) -> RecoveryNotice needs { RecoveryStore, std.sys.Random } fails { blood_red.Error } {
+pub fn start_recovery(subject: str, code: str, now: i64) -> RecoveryNotice needs { RecoveryStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     if now <= 0 || now > 253_402_300_799 || subject.len() == 0 || subject.len() > 255 { fail blood_red.Error.Rejected }
     let spent = code_digest(subject, code)?
     let cancel_token = blood_red.new_secret()?
@@ -143,7 +140,7 @@ pub fn start_recovery(subject: str, code: str, now: i64) -> RecoveryNotice needs
 /// Makes the finish link once the wait is over. Send the result only to the verified address on
 /// file. Call it from a job, or when the person comes back and asks. A new link
 /// replaces the last, an hour later at the soonest.
-pub fn recovery_link(subject: str, now: i64) -> str needs { RecoveryStore, std.sys.Random } fails { blood_red.Error } {
+pub fn recovery_link(subject: str, now: i64) -> str needs { RecoveryStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     if now <= 0 || now > 253_402_300_799 { fail blood_red.Error.Rejected }
     let token = blood_red.new_secret()?
     let link = RecoveryLink { token: blood_red.digest_of("recovery-finish", token)?, subject: subject.clone(), expires_at: now + RECOVERY_LINK_TTL }
@@ -151,7 +148,7 @@ pub fn recovery_link(subject: str, now: i64) -> str needs { RecoveryStore, std.s
     token
 }
 
-priv fn live_link(finish_token: str, now: i64) -> RecoveryLink needs { RecoveryStore } fails { blood_red.Error } {
+priv fn live_link(finish_token: str, now: i64) -> RecoveryLink needs { RecoveryStore, blood_red.primitives.Primitives } fails { blood_red.Error } {
     let .Some(r) = RecoveryStore.find(blood_red.digest_of("recovery-finish", finish_token)?)? else { fail blood_red.Error.Rejected }
     if now < r.expires_at - RECOVERY_LINK_TTL || now >= r.expires_at { fail blood_red.Error.Rejected }
     r
@@ -159,14 +156,14 @@ priv fn live_link(finish_token: str, now: i64) -> RecoveryLink needs { RecoveryS
 
 /// The challenge for the new passkey. The link stays good if the person
 /// closes the passkey prompt and tries again.
-pub fn recovery_challenge(finish_token: str, now: i64) -> str needs { RecoveryStore, ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+pub fn recovery_challenge(finish_token: str, now: i64) -> str needs { RecoveryStore, ChallengeStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     let r = live_link(finish_token, now)?
     new_challenge(.Recover, .Some(r.subject.clone()), now)?
 }
 
 /// Finishes a recovery with a new passkey, which replaces everything the account had. It doesn't
 /// sign the person in: send them through a normal sign-in, then have them make new codes.
-pub fn finish_recovery(site: Site, finish_token: str, client_data: [u8], auth_data: [u8], now: i64) -> Credential needs { RecoveryStore, ChallengeStore } fails { blood_red.Error } {
+pub fn finish_recovery(site: Site, finish_token: str, client_data: [u8], auth_data: [u8], now: i64) -> Credential needs { RecoveryStore, ChallengeStore, blood_red.primitives.Primitives } fails { blood_red.Error } {
     let r = live_link(finish_token, now)?
     let record = check_client_data(site, client_data, .Recover, now)?
     let .Some(owner) = record.subject else { fail blood_red.Error.Rejected }
@@ -185,6 +182,6 @@ pub fn stop_recovery(who: blood_red.Principal, now: i64) needs { RecoveryStore }
 
 /// Cancels from the "this wasn't me" link and returns the account, so you can alert its owner. Make
 /// the page ask for a click: mail scanners open links by themselves.
-pub fn cancel_recovery(cancel_token: str) -> str needs { RecoveryStore } fails { blood_red.Error } {
+pub fn cancel_recovery(cancel_token: str) -> str needs { RecoveryStore, blood_red.primitives.Primitives } fails { blood_red.Error } {
     RecoveryStore.cancel_by_link(blood_red.digest_of("recovery-cancel", cancel_token)?)? ?? fail blood_red.Error.Rejected
 }

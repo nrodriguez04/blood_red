@@ -1,0 +1,18 @@
+/// What passkeys and stored credentials need beyond `crypto.Crypto`.
+namespace blood_red.primitives
+
+/// The backend couldn't start or ran out of memory.
+@derive(Copy, Eq, Show)
+pub struct Unavailable {}
+
+/// Provide `blood_red.openssl.Checks`. Every check answers false when anything goes wrong.
+pub shareable service Primitives {
+    fn sha256(data: [u8]) -> [u8; 32] fails { Unavailable }
+    /// Whether `point` is an uncompressed point (65 bytes, first byte 4) on P-256.
+    fn p256_point_valid(point: [u8]) -> bool
+    /// Whether `signature`, in DER, is `point`'s ECDSA signature over SHA-256 of `message`.
+    fn es256_verify(point: [u8], message: [u8], signature: [u8]) -> bool
+    /// Whether `signature` is `key`'s Ed25519 signature over `message`. Keys of small order, which
+    /// some signatures fit whatever the message, and non-canonical keys are refused.
+    fn ed25519_verify(key: [u8], message: [u8], signature: [u8]) -> bool
+}

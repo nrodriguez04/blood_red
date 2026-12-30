@@ -1,0 +1,139 @@
+/// The OpenSSL layers against published vectors, against Blood's own code, and against bad input.
+namespace blood_red.openssl
+
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+priv fn hex32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0u8; 32]
+    assert std.enc.hex_decode(s, mut out)? == 32
+    out
+}
+
+priv fn point_of(secret: [u8; 32]) -> [u8; 65] {
+    let point: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(secret, mut point)
+    point
+}
+
+test "published vectors" {
+    provide { Sys, Live, Checks } {
+        // FIPS 180-4
+        assert blood_red.primitives.Primitives.sha256("abc")? == hex32("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+        assert blood_red.primitives.Primitives.sha256("")? == hex32("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?
+        // RFC 4231 case 2
+        assert crypto.hmac.sha256("Jefe", "what do ya want for nothing?")? == hex32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")?
+        // RFC 7914 section 11
+        let dk: [u8; 64] = [0u8; 64]
+        crypto.pbkdf2.sha256_into("passwd", "salt", 1, mut dk)?
+        assert std.bytes.eq(dk, hex("55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")?)
+        // RFC 8032 section 7.1, test 2
+        let seed = hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")?
+        let key = crypto.Crypto.ed25519_public_key(seed)?
+        assert key == hex32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?
+        let sig = crypto.Crypto.ed25519_sign(seed, [0x72u8])?
+        assert std.bytes.eq(sig, hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")?)
+        assert crypto.Crypto.ed25519_verify(key, [0x72u8], sig)
+        assert !crypto.Crypto.ed25519_verify(key, [0x73u8], sig)
+    }
+}
+
+test "the same answers as Blood's own code" {
+    provide { Sys, Live, Checks } {
+        let data: Vec<u8> = []
+        for n in 0..200 {
+            data.push((n * 37 % 251).to_u8())
+            assert blood_red.primitives.Primitives.sha256(data)? == std.crypto.sha256(data)
+            assert crypto.hmac.sha256(data, data)? == std.crypto.hmac_sha256(data, data)
+        }
+        for lanes in [1u32, 4] {
+            let params = crypto.argon2.Params { mem_kib: 256, iterations: 3, parallelism: lanes, variant: .Argon2id }
+            let ours = crypto.argon2.hash(data[0..32], data[0..16], params)?
+            provide { crypto.Unaudited } { assert std.bytes.eq(ours, crypto.argon2.hash(data[0..32], data[0..16], params)?) }
+        }
+        for n in 1u8..20 {
+            let secret: [u8; 32] = [n; 32]
+            let msg = data[0..n.to_u64()]
+            let point = point_of(secret)
+            assert blood_red.primitives.Primitives.p256_point_valid(point)
+            let der = tls.ecdsa_p256_sign(secret, std.crypto.sha256(msg))
+            assert blood_red.primitives.Primitives.es256_verify(point, msg, der)
+            assert !blood_red.primitives.Primitives.es256_verify(point, data[0..n.to_u64() + 1], der)
+            assert crypto.Crypto.ed25519_public_key(secret)? == std.crypto.ed25519_public(secret)
+            assert std.bytes.eq(crypto.Crypto.ed25519_sign(secret, msg)?, std.crypto.ed25519_sign_bytes(secret, msg))
+        }
+    }
+}
+
+test "Ed25519 keys of small order and non-canonical keys are refused" {
+    provide { Sys, Live, Checks } {
+        // With the identity as key and as R, and S = 0, the equation holds for every message.
+        let sig: [u8; 64] = [0u8; 64]
+        sig[0] = 1
+        let y = [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ]
+        for text in y {
+            for sign in [0u8, 0x80] {
+                let key = hex32(text)?
+                key[31] = key[31] | sign
+                // An order-8 key fits one message in eight, so try plenty.
+                for m in 0u8..64 {
+                    assert !crypto.Crypto.ed25519_verify(key, [m], sig)
+                    assert !blood_red.primitives.Primitives.ed25519_verify(key, [m], sig)
+                }
+            }
+        }
+        // A good key that looks most like a non-canonical one still works.
+        let seed = hex32("0000000000000000000000000000000000000000000000000000000000000068")?
+        let near = crypto.Crypto.ed25519_public_key(seed)?
+        assert near[31] | 0x80 == 0xff && near[0] >= 0xed
+        assert crypto.Crypto.ed25519_verify(near, "m", crypto.Crypto.ed25519_sign(seed, "m")?)
+    }
+}
+
+test "malformed points, signatures and lengths are refused" {
+    provide { Sys, Live, Checks } {
+        let point = point_of([3u8; 32])
+        let der = tls.ecdsa_p256_sign([3u8; 32], std.crypto.sha256("m"))
+        assert blood_red.primitives.Primitives.es256_verify(point, "m", der)
+        for i in 0..point.len() {
+            let bad = point
+            bad[i] = bad[i] ^ 1
+            assert !blood_red.primitives.Primitives.p256_point_valid(bad)
+            assert !blood_red.primitives.Primitives.es256_verify(bad, "m", der)
+        }
+        for i in 0..der.len() {
+            let bad = der.clone()
+            bad[i] = bad[i] ^ 1
+            assert !blood_red.primitives.Primitives.es256_verify(point, "m", bad)
+            assert !blood_red.primitives.Primitives.es256_verify(point, "m", der[0..i])
+        }
+        // OpenSSL also reads the old "hybrid" form, which starts with 6 or 7.
+        for first in [2u8, 3, 6, 7] {
+            let bad = point
+            bad[0] = first
+            assert !blood_red.primitives.Primitives.p256_point_valid(bad)
+            assert !blood_red.primitives.Primitives.es256_verify(bad, "m", der)
+        }
+        let long = der.clone()
+        long.push(0)
+        assert !blood_red.primitives.Primitives.es256_verify(point, "m", long)
+        assert !blood_red.primitives.Primitives.p256_point_valid([])
+        assert !blood_red.primitives.Primitives.p256_point_valid(point[0..64])
+        assert !blood_red.primitives.Primitives.ed25519_verify([5u8; 31], "m", [0u8; 64])
+        assert !blood_red.primitives.Primitives.ed25519_verify(std.crypto.ed25519_public([3u8; 32]), "m", [0u8; 63])
+        let out: [u8; 32] = [0u8; 32]
+        let weak = crypto.argon2.Params { mem_kib: 8, iterations: 1, parallelism: 1, variant: .Argon2i }
+        assert (try crypto.argon2.hash_into("p", [0u8; 16], weak, mut out)) is .Err(.Unsupported)
+        assert (try crypto.argon2.hash_into("p", [0u8; 15], crypto.argon2.Params {}, mut out)) is .Err(.InvalidParams)
+        assert (try crypto.argon2.hash_into("p", [0u8; 16], crypto.argon2.Params { mem_kib: 1 }, mut out)) is .Err(.Backend)
+        assert (try crypto.pbkdf2.sha256_into("p", "s", 0, mut out)) is .Err(.InvalidParams)
+        assert (try crypto.Crypto.ed25519_sign([1u8; 31], "m")) is .Err(.InvalidKeyLength)
+        assert (try crypto.Crypto.hmac_sha512("k", "d")) is .Err(.Unsupported)
+    }
+}

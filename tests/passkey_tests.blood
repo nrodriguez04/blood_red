@@ -1,5 +1,5 @@
 /// Tests for passkey registration and sign-in with a software authenticator.
-namespace blood_red.passkey.tests
+namespace blood_red.tests.passkey
 
 priv const NOW: i64 = 1_800_000_000
 
@@ -69,19 +69,19 @@ priv fn sign(es256: bool, data: [u8], client_data: [u8]) -> Vec<u8> {
     std.slice.to_vec(std.crypto.ed25519_sign_bytes([3u8; 32], msg))
 }
 
-priv fn register(es256: bool) -> blood_red.passkey.Credential needs { blood_red.passkey.ChallengeStore, std.sys.Random } fails { blood_red.Error } {
+priv fn register(es256: bool) -> blood_red.passkey.Credential needs { blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives, std.sys.Random } fails { blood_red.Error } {
     let ch = blood_red.passkey.begin(.Register, .Some("u"), NOW)?
     blood_red.passkey.finish_registration(site()?, "u", client("webauthn.create", ch, "https://login.example.test"), attested(es256, 0x45), NOW + 5)?
 }
 
-priv fn attempt(cred: blood_red.passkey.Credential, client_data: str, data: [u8], now: i64) -> Result<u32, blood_red.Error> needs { blood_red.passkey.ChallengeStore } fails { blood_red.Error } {
+priv fn attempt(cred: blood_red.passkey.Credential, client_data: str, data: [u8], now: i64) -> Result<u32, blood_red.Error> needs { blood_red.passkey.ChallengeStore, blood_red.primitives.Primitives } fails { blood_red.Error } {
     let es = cred.key is .Es256(_)
     let s = site()?
     try blood_red.passkey.finish_sign_in(s, cred, client_data, data, sign(es, data, client_data), now)
 }
 
 test "both key types register and sign in, once per challenge" {
-    provide { MemoryChallenges, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryChallenges, std.sys.Random.Live } {
         for es in [true, false] {
             let cred = register(es)?
             assert cred.id.len() == 16
@@ -95,7 +95,7 @@ test "both key types register and sign in, once per challenge" {
 }
 
 test "phishing, replay and downgrade attempts are refused" {
-    provide { MemoryChallenges, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryChallenges, std.sys.Random.Live } {
         let cred = register(true)?
         let good = "https://login.example.test"
         let ok = auth("example.test", 0x05, 0)
@@ -128,7 +128,7 @@ test "phishing, replay and downgrade attempts are refused" {
 }
 
 test "a bad signature or a cloned authenticator is refused" {
-    provide { MemoryChallenges, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryChallenges, std.sys.Random.Live } {
         let good = "https://login.example.test"
         let cred = register(true)?
         let ch = blood_red.passkey.begin(.SignIn, .None, NOW)?
@@ -146,7 +146,7 @@ test "a bad signature or a cloned authenticator is refused" {
 }
 
 test "malformed registrations are refused" {
-    provide { MemoryChallenges, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryChallenges, std.sys.Random.Live } {
         let good = "https://login.example.test"
         let whole = attested(true, 0x45)
         for n in 0..whole.len() {
@@ -179,7 +179,7 @@ test "a site must be HTTPS on its own domain" {
 priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
 
 test "a passkey made by pyca/cryptography registers and signs in" {
-    provide { MemoryChallenges, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryChallenges, std.sys.Random.Live } {
         let ch = "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM"
         let origin = "https://login.example.test"
         blood_red.passkey.ChallengeStore.put(blood_red.passkey.ChallengeRecord { challenge: blood_red.digest_of("webauthn", ch)?, purpose: .Register, subject: .Some("u"), expires_at: NOW + 60 })?
@@ -254,7 +254,7 @@ priv fn owner(assurance: blood_red.Assurance) -> blood_red.Principal {
 priv const DAY: i64 = 86400
 
 test "recovery needs a code, a day, a link and a new passkey, in that order" {
-    provide { MemoryChallenges, MemoryRecovery, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryChallenges, MemoryRecovery, std.sys.Random.Live } {
         assert (try blood_red.passkey.new_recovery_codes(owner(.Password), NOW)) is .Err(.Rejected)
         assert (try blood_red.passkey.new_recovery_codes(owner(.Passkey), NOW + 301)) is .Err(.Rejected)
         let codes = blood_red.passkey.new_recovery_codes(owner(.Passkey), NOW)?
@@ -302,7 +302,7 @@ test "recovery needs a code, a day, a link and a new passkey, in that order" {
 }
 
 test "the owner can stop a recovery, and every code dies with it" {
-    provide { MemoryChallenges, MemoryRecovery, std.sys.Random.Live } {
+    provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks, MemoryChallenges, MemoryRecovery, std.sys.Random.Live } {
         let codes = blood_red.passkey.new_recovery_codes(owner(.Passkey), NOW)?
         let n = blood_red.passkey.start_recovery("u", codes[0], NOW)?
         assert blood_red.passkey.cancel_recovery(n.cancel_token)? == "u"

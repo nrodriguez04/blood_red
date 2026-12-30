@@ -1,0 +1,69 @@
+/// blood_red's cryptography. Provide all three together at your program's root:
+///
+/// `provide { blood_red.openssl.Sys, blood_red.openssl.Live, blood_red.openssl.Checks }`
+namespace blood_red.openssl
+
+/// The calls into `shim.c`. Private: use them through `Live` and `Checks`. Each answers 1 or 0.
+pub shareable extern service Sys {
+    priv fn c_sha256(data: [u8], mut out: [u8]) -> i32 = "blood_red_sha256"
+    priv fn c_hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "blood_red_hmac_sha256"
+    priv fn c_pbkdf2_sha256(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) -> i32 = "blood_red_pbkdf2_sha256"
+    priv fn c_argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, lanes: u32, mut out: [u8]) -> i32 = "blood_red_argon2id"
+    priv fn c_ed25519_public(seed: [u8], mut out: [u8]) -> i32 = "blood_red_ed25519_public"
+    priv fn c_ed25519_sign(seed: [u8], message: [u8], mut out: [u8]) -> i32 = "blood_red_ed25519_sign"
+    priv fn c_ed25519_verify(key: [u8], message: [u8], signature: [u8]) -> i32 = "blood_red_ed25519_verify"
+    priv fn c_p256_valid(point: [u8]) -> i32 = "blood_red_p256_valid"
+    priv fn c_es256_verify(point: [u8], message: [u8], signature: [u8]) -> i32 = "blood_red_es256_verify"
+}
+
+/// `crypto.Crypto` for tokens, passwords and the PostgreSQL login. Only what blood_red uses is here:
+/// HMAC-SHA-384/512, AES-GCM and the other Argon2 variants fail `crypto.Error.Unsupported`.
+pub layer Live: crypto.Crypto needs { Sys } {
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { crypto.Error } {
+        let out: [u8; 32] = [0u8; 32]
+        if Sys.c_hmac_sha256(key, data, mut out) != 1 { fail crypto.Error.Backend }
+        out
+    }
+    fn hmac_sha384(_key: [u8], _data: [u8]) -> [u8; 48] fails { crypto.Error } { fail crypto.Error.Unsupported }
+    fn hmac_sha512(_key: [u8], _data: [u8]) -> [u8; 64] fails { crypto.Error } { fail crypto.Error.Unsupported }
+    fn pbkdf2_sha256_into(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) fails { crypto.Error } {
+        if iterations == 0 { fail crypto.Error.InvalidParams }
+        if out.len() == 0 { fail crypto.Error.InvalidOutputLength }
+        if Sys.c_pbkdf2_sha256(password, salt, iterations, mut out) != 1 { fail crypto.Error.Backend }
+    }
+    fn argon2_hash_into(password: [u8], salt: [u8], params: crypto.argon2.Params, mut out: [u8]) fails { crypto.Error } {
+        if !(params.variant is .Argon2id) { fail crypto.Error.Unsupported }
+        if out.len() < 16 || out.len() > 1024 { fail crypto.Error.InvalidOutputLength }
+        if salt.len() < 16 || params.iterations == 0 || params.parallelism == 0 { fail crypto.Error.InvalidParams }
+        if Sys.c_argon2id(password, salt, params.mem_kib, params.iterations, params.parallelism, mut out) != 1 { fail crypto.Error.Backend }
+    }
+    fn ed25519_public_key(seed: [u8]) -> [u8; 32] fails { crypto.Error } {
+        if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 32] = [0u8; 32]
+        if Sys.c_ed25519_public(seed, mut out) != 1 { fail crypto.Error.Backend }
+        out
+    }
+    fn ed25519_sign(seed: [u8], message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 64] = [0u8; 64]
+        if Sys.c_ed25519_sign(seed, message, mut out) != 1 { fail crypto.Error.Backend }
+        out
+    }
+    fn ed25519_verify(public_key: [u8; 32], message: [u8], signature: [u8; 64]) -> bool {
+        Sys.c_ed25519_verify(public_key, message, signature) == 1
+    }
+    fn aes_gcm_seal_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _plain: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail crypto.Error.Unsupported }
+    fn aes_gcm_open_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _sealed: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail crypto.Error.Unsupported }
+}
+
+/// `blood_red.primitives.Primitives` for passkeys and stored credentials.
+pub layer Checks: blood_red.primitives.Primitives needs { Sys } {
+    fn sha256(data: [u8]) -> [u8; 32] fails { blood_red.primitives.Unavailable } {
+        let out: [u8; 32] = [0u8; 32]
+        if Sys.c_sha256(data, mut out) != 1 { fail blood_red.primitives.Unavailable {} }
+        out
+    }
+    fn p256_point_valid(point: [u8]) -> bool { Sys.c_p256_valid(point) == 1 }
+    fn es256_verify(point: [u8], message: [u8], signature: [u8]) -> bool { Sys.c_es256_verify(point, message, signature) == 1 }
+    fn ed25519_verify(key: [u8], message: [u8], signature: [u8]) -> bool { Sys.c_ed25519_verify(key, message, signature) == 1 }
+}

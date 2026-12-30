@@ -28,7 +28,8 @@ jobs:
       - name: Install the pinned Blood compiler
         run: |
           set -eu
-          command -v ld.lld >/dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq --no-install-recommends clang lld; }
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends clang lld libssl-dev libargon2-dev
           archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
           echo "$BLOOD_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
@@ -38,4 +39,4 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test --release --skip-tag db
-      - run: store/test-db.sh
+      - run: tests/test-db.sh
