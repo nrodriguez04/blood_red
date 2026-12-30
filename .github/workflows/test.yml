@@ -13,9 +13,18 @@ jobs:
       # From anomalyco/blood .github/release/seed.json. Change both together.
       BLOOD_SHA256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
+      # This repository uses SHA-256 object names, which the usual checkout action can't fetch.
+      - name: Check out this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git clone --quiet --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" .
+          git fetch --quiet origin "$GITHUB_REF"
+          git checkout --quiet --detach "$GITHUB_SHA"
       - name: Install the pinned Blood compiler
         run: |
           set -eu
